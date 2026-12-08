@@ -1,0 +1,146 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_anthropic.ClaudeStream over recorded server-sent events, read in small pieces: text,
+reasoning with its signature, a tool call whose input arrives in parts, ping, usage and
+stop reason; the whole reply put together; an error event; a stream cut before
+message_stop; a refusal; close.
+*/
+
+program stream
+
+import io
+import io.stream
+import ai
+import encoding.json
+import ai_anthropic
+
+class PieceReader extends io.stream.ReaderBase {
+    var data : string
+    var pos : int32
+    fn init(d : string) {
+        super.init()
+        self.data = d
+        self.pos = 0
+    }
+    override fn read(max : int32) var -> string {
+        if self.pos >= self.data.len() {
+            return ""
+        }
+        var n : int32 = 7
+        if n > max {
+            n = max
+        }
+        if self.pos + n > self.data.len() {
+            n = self.data.len() - self.pos
+        }
+        val s : string = self.data.substring(self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return s
+    }
+}
+
+fn ev(name : string, data : string) -> string {
+    return "event: " + name + "\ndata: " + data + "\n\n"
+}
+
+fn kind_name(k : enum ai.EventKind) -> string {
+    match (k) {
+        ai.EventKind.TEXT: return "TEXT"
+        ai.EventKind.THINKING: return "THINKING"
+        ai.EventKind.TOOL_CALL_START: return "TOOL_CALL_START"
+        ai.EventKind.TOOL_INPUT_DELTA: return "TOOL_INPUT_DELTA"
+        ai.EventKind.STOP: return "STOP"
+    }
+    return "?"
+}
+
+fn full() -> string {
+    var s : string = ""
+    s = s + ev("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{{\"input_tokens\":25,\"output_tokens\":1}}}}}}")
+    s = s + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"Need the weather.\"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"EqQ\"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"BCD\"}}}}")
+    s = s + ev("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":0}}")
+    s = s + ev("ping", "{{\"type\":\"ping\"}}")
+    s = s + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Let me \"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"text_delta\",\"text\":\"check, café.\"}}}}")
+    s = s + ev("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":1}}")
+    s = s + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{{}}}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"city\\\": \\\"Ly\"}}}}")
+    s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"on\\\"}}\"}}}}")
+    s = s + ev("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":2}}")
+    s = s + ev("message_delta", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":61}}}}")
+    s = s + ev("message_stop", "{{\"type\":\"message_stop\"}}")
+    return s
+}
+
+fn main() -> int32 {
+    var s : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(full()))
+    for var e in s.events() {
+        io.println(kind_name(e.kind) + " [" + e.text + "] " + e.tool_id + " " + e.tool_name)
+    }
+    val r : ai.Reply = s.reply()
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    io.println("thinking: " + encoding.json.stringify(r.message().blocks()[0].data()))
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+
+    // text() only, then reply().
+    var t : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(full()))
+    var pieces : array<string> = []
+    for var p in t.text() {
+        pieces.append(p)
+    }
+    io.println("text: " + pieces.join("|") + " -> " + t.reply().text())
+
+    // An error event in the middle.
+    val failing : string = ev("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"usage\":{{\"input_tokens\":1}}}}}}")
+        + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}")
+        + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hel\"}}}}")
+        + ev("error", "{{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}")
+    var f : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(failing))
+    try {
+        for var p in f.text() {
+            io.println("before the error: " + p)
+        }
+    } catch (e : ai.OverloadedException) {
+        io.println("error event: " + e.message)
+    }
+
+    // Cut before message_stop.
+    val cut : string = ev("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"usage\":{{\"input_tokens\":1}}}}}}")
+        + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}")
+    var c : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(cut))
+    try {
+        _ = c.reply()
+    } catch (e : ai.LlmException) {
+        io.println("cut: " + e.message)
+    }
+
+    // A refusal.
+    val refused : string = ev("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"usage\":{{\"input_tokens\":1}}}}}}")
+        + ev("message_delta", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"refusal\",\"stop_details\":{{\"type\":\"refusal\",\"category\":\"bio\",\"explanation\":null}}}},\"usage\":{{\"output_tokens\":0}}}}")
+        + ev("message_stop", "{{\"type\":\"message_stop\"}}")
+    var rf : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(refused))
+    try {
+        _ = rf.reply()
+    } catch (e : ai.RefusalException) {
+        io.println("refusal: " + e.message)
+    }
+
+    // Closed after the first piece.
+    var early : ai.Stream = ai_anthropic.ClaudeStream(PieceReader(full()))
+    var n : int32 = 0
+    for var p in early.text() {
+        n = n + 1
+        early.close()
+        early.close()
+    }
+    io.println("closed early: {n} piece(s), reply [" + early.reply().text() + "]")
+    return 0
+}

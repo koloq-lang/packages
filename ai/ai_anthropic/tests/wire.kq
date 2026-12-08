@@ -1,0 +1,115 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+The wire format of ai_anthropic, without a network: the request body (system, messages
+of every block kind, a reasoning block sent back as given, tools, a structured answer
+with its schema closed, effort, fallbacks, streaming), the reply (blocks in order,
+usage, stop reasons), the error of each status, and a refusal's text.
+*/
+
+program wire
+
+import io
+import ai
+import ai.schema
+import encoding.json
+import ai_anthropic
+
+fn show(e : ai.LlmException) -> string {
+    try {
+        throw e
+    } catch (x : ai.RateLimitException) {
+        return "RateLimit(" + x.retry_after_ms.to_string() + " ms) " + x.message
+    } catch (x : ai.OverloadedException) {
+        return "Overloaded " + x.message
+    } catch (x : ai.AuthException) {
+        return "Auth " + x.message
+    } catch (x : ai.ContextLengthException) {
+        return "ContextLength " + x.message
+    } catch (x : ai.LlmException) {
+        return "Llm " + x.message
+    }
+    return "?"
+}
+
+fn main() -> int32 {
+    // A conversation with every kind of block.
+    var chat : ai.Chat = ai.Chat(system="Be brief.")
+    chat.user("Weather in Lyon?")
+    var thinking : encoding.json.JsonValue = encoding.json.parse("{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}}")
+    var args : encoding.json.JsonValue = encoding.json.json_object()
+    args.set("city", encoding.json.json_string("Lyon"))
+    chat.add(ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_thinking("", thinking),
+        ai.Block.of_thinking("no signature: not sent"),
+        ai.Block.of_text("Checking."),
+        ai.Block.of_call(ai.ToolCall("toolu_1", "get_weather", args))]))
+    var ok : ai.ToolResult = ai.ToolResult.text("18 C")
+    ok.set_call_id("toolu_1")
+    var bad : ai.ToolResult = ai.ToolResult.error("no such city")
+    bad.set_call_id("toolu_2")
+    chat.tool_results([ok, bad])
+
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(ai.ToolBase("get_weather", "Current weather of a city.", ai.schema.object().field("city", ai.schema.text())))
+    io.println(encoding.json.stringify(ai_anthropic.request_body("claude-opus-5-5", chat, tools, [], ai.settings(), false, "", false)))
+
+    // Streaming, effort, fallbacks: tools stream their input.
+    io.println(encoding.json.stringify(ai_anthropic.request_body("claude-opus-5-5", chat, tools, [], ai.settings(), true, "high", true)))
+
+    // A structured answer: every object closed.
+    var shape : ai.schema.Schema = ai.schema.object()
+        .field("title", ai.schema.text())
+        .field("tags", ai.schema.list(ai.schema.object().field("name", ai.schema.text())))
+    var plain : ai.Chat = ai.Chat()
+    plain.user("Triage this.")
+    io.println(encoding.json.stringify(ai_anthropic.request_body("claude-sonnet-5-5", plain, ai.Toolbox(), [shape], ai.settings(), false, "", false)))
+
+    // A fallback marker: before it only text goes back.
+    var mixed : ai.Chat = ai.Chat()
+    mixed.user("Go.")
+    mixed.add(ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_thinking("", thinking),
+        ai.Block.of_text("Partial "),
+        ai.Block.of_call(ai.ToolCall("toolu_9", "get_weather", args)),
+        ai.Block.of_thinking("", encoding.json.parse("{{\"type\":\"fallback\",\"from\":{{\"model\":\"a\"}},\"to\":{{\"model\":\"b\"}}}}")),
+        ai.Block.of_text("rest.")]))
+    io.println(encoding.json.stringify(ai_anthropic.request_body("claude-opus-5-5", mixed, ai.Toolbox(), [], ai.settings(), false, "", false)["messages"][1]))
+
+    io.println("fallbacks: opus-5-5 {ai_anthropic.takes_fallbacks(\"claude-opus-5-5\")}, haiku-5-5 {ai_anthropic.takes_fallbacks(\"claude-haiku-5-5\")}")
+
+    // A reply.
+    val doc : encoding.json.JsonValue = encoding.json.parse("{{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s\"}},{{\"type\":\"text\",\"text\":\"Let me look.\"}},{{\"type\":\"tool_use\",\"id\":\"toolu_7\",\"name\":\"get_weather\",\"input\":{{\"city\":\"Paris\"}}}},{{\"type\":\"server_tool_use\",\"id\":\"x\"}}],\"stop_reason\":\"tool_use\",\"usage\":{{\"input_tokens\":42,\"output_tokens\":17}}}}")
+    val r : ai.Reply = ai_anthropic.parse_reply(doc)
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+    io.println("thinking data: " + encoding.json.stringify(r.message().blocks()[0].data()))
+    io.println("raw model: " + r.raw()["model"].as_string())
+    try {
+        _ = ai_anthropic.parse_reply(encoding.json.parse("{{\"type\":\"error\"}}"))
+    } catch (e : ai.LlmException) {
+        io.println("not a message: " + e.message)
+    }
+
+    val names : array<string> = ["end_turn", "max_tokens", "tool_use", "stop_sequence", "refusal", "pause_turn"]
+    var marks : array<string> = []
+    for var n in names {
+        var s : enum ai.StopReason = ai_anthropic.stop_reason(n)
+        marks.append(n + "=" + (s == ai.StopReason.OTHER ? "OTHER" : "known"))
+    }
+    io.println(marks.join(" "))
+
+    // Errors.
+    io.println(show(ai_anthropic.error_for(429, "7", "{{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}}}")))
+    io.println(show(ai_anthropic.error_for(529, "", "{{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}}}")))
+    io.println(show(ai_anthropic.error_for(500, "", "not json")))
+    io.println(show(ai_anthropic.error_for(401, "", "{{\"type\":\"error\",\"error\":{{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}}}")))
+    io.println(show(ai_anthropic.error_for(400, "", "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 1200000 tokens > 1000000 maximum\"}}}}")))
+    io.println(show(ai_anthropic.error_for(400, "", "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"max_tokens: required\"}}}}")))
+    io.println(ai_anthropic.refusal_text(encoding.json.parse("{{\"stop_details\":{{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"not this\"}}}}")))
+    io.println(ai_anthropic.refusal_text(encoding.json.json_object()))
+    return 0
+}

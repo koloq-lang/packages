@@ -1,0 +1,208 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_agent_cli.Session on the Claude dialect, against tests/fixtures/fake-claude (Claude Code's
+events): turns in one process, the session id, steps and edited files, a denial (blocked,
+its rules, the step denied), live permissions (no rules), a CLI error, the CLI exiting,
+the idle timeout, a turn stopped by the watcher, a turn with grants, restart and forget,
+standard error, and CliModel.
+*/
+
+program claude
+
+import io
+import os
+import fs
+import io.file
+import ai
+import ai.schema
+import encoding.json
+import ai_agent_cli
+
+class Recorder extends ai_agent_cli.Watcher {
+    var log : array<string>
+    var steps : array<string>
+    var stderr_seen : bool
+    var stop_after_step : bool
+    var stop : bool
+    fn init() {
+        super.init()
+        self.log = []
+        self.steps = []
+        self.stderr_seen = false
+        self.stop_after_step = false
+        self.stop = false
+    }
+    override fn on_step(step : ai_agent_cli.Step) var {
+        self.steps.append(step.n.to_string() + " " + step.tool + " " + step.kind + " [" + step.label + "] " + ai_agent_cli.status_name(step.status))
+        if self.stop_after_step {
+            self.stop = true
+        }
+    }
+    override fn on_stderr(text : string) var {
+        self.stderr_seen = true
+    }
+    override fn on_log(line : string) var {
+        self.log.append(line)
+    }
+    override fn should_stop() var -> bool {
+        return self.stop
+    }
+}
+
+fn fixtures() -> string {
+    if fs.exists("tests/fixtures/fake-claude") {
+        return fs.real_path("tests/fixtures")
+    }
+    // target/debug/tests/claude/claude.kqx -> the package
+    var p : string = fs.real_path(os.args()[0])
+    var k : int32 = 0
+    while k < 5 {
+        var i : int32 = p.len() - 1
+        while i > 0 and p[i] != '/' {
+            i = i - 1
+        }
+        p = p.substring(0, i)
+        k = k + 1
+    }
+    return p + "/tests/fixtures"
+}
+
+var fixtures_dir : string = ""
+
+fn show(name : string, o : ai_agent_cli.TurnOutcome) {
+    var failure : string = ""
+    if o.failure == ai_agent_cli.Failure.CLI_ERROR { failure = " CLI_ERROR" }
+    if o.failure == ai_agent_cli.Failure.EXITED { failure = " EXITED" }
+    if o.failure == ai_agent_cli.Failure.TIMED_OUT { failure = " TIMED_OUT" }
+    if o.failure == ai_agent_cli.Failure.START_FAILED { failure = " START_FAILED" }
+    var answer : string = o.answer
+    if answer.contains(" of pid ") {
+        answer = answer.substring(0, answer.find(" of pid "))
+    }
+    val dir : string = global.fixtures_dir
+    io.println(name + ": " + o.status_text() + failure + " [" + answer + "] error=[" + o.error.replace(dir, "<fixtures>") + "] rules=[" + o.denied_rules.join(", ") + "] steps=" + o.steps.len().to_string() + " id=" + o.session_id)
+}
+
+fn args_of(path : string) -> string {
+    return io.file.read_file(path).trim().replace("\n", " ")
+}
+
+fn main() -> int32 {
+    val fx : string = fixtures()
+    global.fixtures_dir = fx
+    val args_file : string = fs.real_path(".") + "/target/fake-claude-args"
+    var opts : ai_agent_cli.Options = ai_agent_cli.Options(fx + "/fake-claude")
+    opts.set_env("FAKE_CLAUDE_ARGS", args_file)
+    opts.cwd = fx
+    var s : ai_agent_cli.Session = ai_agent_cli.Session(opts)
+    io.println("dialect claude: {opts.dialect == ai_agent_cli.Dialect.CLAUDE}, running before: {s.is_running()}")
+    var w : Recorder = Recorder()
+
+    var a : ai_agent_cli.TurnOutcome = s.turn("hello", w)
+    show("first", a)
+    val pid : int32 = s.pid()
+    var b : ai_agent_cli.TurnOutcome = s.turn("again", w)
+    show("second", b)
+    io.println("same process: {s.pid() == pid}, args: " + args_of(args_file))
+    io.println("stderr seen: {w.stderr_seen}")
+
+    w.steps = []
+    var t : ai_agent_cli.TurnOutcome = s.turn("TOOLS", w)
+    show("tools", t)
+    io.println("  " + w.steps.join("\n  "))
+    io.println("  edited: " + t.edited_files().join(","))
+    val json_ok : bool = encoding.json.stringify(t.steps[1].to_json()).contains("\"status\":\"done\"")
+    io.println("  json: {json_ok}")
+
+    w.steps = []
+    var d : ai_agent_cli.TurnOutcome = s.turn("DENY", w)
+    show("deny", d)
+    io.println("  " + w.steps.join("\n  "))
+    for var r in d.denied_rules {
+        io.println("  ask: " + ai_agent_cli.describe_rule(r))
+    }
+
+    // The plan's limits, as the CLI tells them during the turn; none on a turn that tells none
+    var lim : ai_agent_cli.TurnOutcome = s.turn("LIMIT", w)
+    show("limit", lim)
+    io.println("  rate limit: " + encoding.json.stringify(lim.rate_limit) + ", before: " + encoding.json.stringify(b.rate_limit))
+
+    var e : ai_agent_cli.TurnOutcome = s.turn("ERR", w)
+    show("error", e)
+
+    // A turn granted the rules of the denial: one start with them in --allowedTools, resumed.
+    var g : ai_agent_cli.TurnOutcome = s.turn_with_grants("granted", d.denied_rules, w)
+    show("granted", g)
+    io.println("  args: " + args_of(args_file))
+    var after : ai_agent_cli.TurnOutcome = s.turn("after", w)
+    io.println("  then without them: " + args_of(args_file))
+
+    // The CLI exits during a turn; the next turn starts it again, resuming.
+    var x : ai_agent_cli.TurnOutcome = s.turn("DIE", w)
+    show("exit", x)
+    io.println("  running: {s.is_running()}")
+    var y : ai_agent_cli.TurnOutcome = s.turn("back", w)
+    show("restarted", y)
+
+    // Silence: killed after the idle timeout.
+    s.set_idle_timeout_ms(1000)
+    var z : ai_agent_cli.TurnOutcome = s.turn("SILENT", w)
+    show("silent", z)
+    s.set_idle_timeout_ms(ai_agent_cli.DEFAULT_IDLE_TIMEOUT_MS)
+
+    // Stopped by the watcher after the first step.
+    var stopper : Recorder = Recorder()
+    stopper.stop_after_step = true
+    var st : ai_agent_cli.TurnOutcome = s.turn("SLOW", stopper)
+    show("stopped", st)
+    io.println("  " + stopper.steps.join("\n  ") + " (in {st.duration_ms < 3000})")
+
+    // Live permissions: denials mark steps, give no rule.
+    var live_opts : ai_agent_cli.Options = s.options()
+    live_opts.permission_prompt_tool = "mcp__hub__approve_tool"
+    s.restart(live_opts)
+    var l : ai_agent_cli.TurnOutcome = s.turn("DENY", w)
+    show("live", l)
+    io.println("  args: " + args_of(args_file))
+
+    // A new folder: the conversation is forgotten.
+    s.forget_session()
+    var f : ai_agent_cli.TurnOutcome = s.turn("fresh", w)
+    io.println("forgotten: " + args_of(args_file))
+
+    // As an ai.Model.
+    var m : ai.Model = ai_agent_cli.CliModel(s)
+    var chat : ai.Chat = ai.Chat()
+    chat.user("model")
+    val answered : bool = m.complete(chat).text().contains("réglé")
+    io.println("model: {answered}")
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(ai.ToolBase("t", "d", ai.schema.object()))
+    try {
+        _ = m.complete(chat, tools)
+    } catch (ex : ai.LlmException) {
+        io.println("toolbox: " + ex.message)
+    }
+    chat.user("ERR")
+    try {
+        _ = m.complete(chat)
+    } catch (ex : ai.LlmException) {
+        io.println("failed turn: " + ex.message.replace(fx, "<fixtures>"))
+    }
+    s.close()
+    s.close()
+    io.println("closed: {not s.is_running()}")
+
+    var missing : ai_agent_cli.Session = ai_agent_cli.Session(ai_agent_cli.Options(fx + "/no-such-cli"))
+    show("missing", missing.turn("x", w))
+    var logged : bool = false
+    for var line in w.log {
+        if line.starts_with("started ") {
+            logged = true
+        }
+    }
+    io.println("logged starts: {logged}")
+    return 0
+}

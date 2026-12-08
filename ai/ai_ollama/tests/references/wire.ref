@@ -1,0 +1,16 @@
+{"model":"qwen3","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Lyon, and the time?"},{"role":"assistant","content":"Checking.","tool_calls":[{"function":{"name":"get_weather","arguments":{"city":"Lyon"}}},{"function":{"name":"get_time","arguments":{}}}]},{"role":"tool","content":"18 C","tool_name":"get_weather"},{"role":"tool","content":"error: no clock","tool_name":"get_time"}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"options":{"num_predict":4096},"stream":false}
+{"model":"qwen3","messages":[{"role":"user","content":"Hi."}],"options":{"num_predict":256,"temperature":0.2},"think":false,"keep_alive":"10m","stream":true}
+{"model":"qwen3","messages":[{"role":"user","content":"Hi."}],"format":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]},"think":true,"stream":false}
+reply: [Let me look.] blocks=4 usage=42/17 tool_use=true
+thinking: Need the weather.
+call call_0 get_weather {"city":"Paris"}
+call call_1 get_time {"zone":"UTC"}
+length: max_tokens=true
+not a reply: ollama: model 'nope' not found
+not a reply: ollama: the response is not a chat response
+stop=known length=known load=OTHER
+Llm ollama 404: model "nope" not found, try pulling it first -- `ollama pull nope`
+Overloaded ollama 500: llama runner process has terminated
+ContextLength ollama 400: input exceeds the context length
+Auth ollama 401: unauthorized
+Llm ollama 400: not json

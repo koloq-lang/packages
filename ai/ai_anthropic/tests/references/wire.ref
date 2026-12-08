@@ -1,0 +1,19 @@
+{"model":"claude-opus-5-5","max_tokens":4096,"system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"Weather in Lyon?"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig1"},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Lyon"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"18 C"},{"type":"tool_result","tool_use_id":"toolu_2","content":"no such city","is_error":true}]}],"tools":[{"name":"get_weather","description":"Current weather of a city.","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}
+{"model":"claude-opus-5-5","max_tokens":4096,"system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"Weather in Lyon?"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig1"},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Lyon"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"18 C"},{"type":"tool_result","tool_use_id":"toolu_2","content":"no such city","is_error":true}]}],"tools":[{"name":"get_weather","description":"Current weather of a city.","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},"eager_input_streaming":true}],"output_config":{"effort":"high"},"fallbacks":"default","stream":true}
+{"model":"claude-sonnet-5-5","max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"Triage this."}]}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"},"tags":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}},"required":["title","tags"],"additionalProperties":false}}}}
+{"role":"assistant","content":[{"type":"text","text":"Partial "},{"type":"text","text":"rest."}]}
+fallbacks: opus-5-5 true, haiku-5-5 false
+reply: [Let me look.] blocks=3 usage=42/17 tool_use=true
+call toolu_7 get_weather {"city":"Paris"}
+thinking data: {"type":"thinking","thinking":"","signature":"s"}
+raw model: claude-opus-5-5
+not a message: anthropic: the response is not a message
+end_turn=known max_tokens=known tool_use=known stop_sequence=known refusal=known pause_turn=OTHER
+RateLimit(7000 ms) anthropic 429 rate_limit_error: slow down
+Overloaded anthropic 529 overloaded_error: Overloaded
+Overloaded anthropic 500: not json
+Auth anthropic 401 authentication_error: invalid x-api-key
+ContextLength anthropic 400 invalid_request_error: prompt is too long: 1200000 tokens > 1000000 maximum
+Llm anthropic 400 invalid_request_error: max_tokens: required
+the model declined to answer (cyber): not this
+the model declined to answer

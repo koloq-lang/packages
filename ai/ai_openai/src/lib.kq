@@ -1,0 +1,1006 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/#
+The OpenAI provider of `ai`: the Chat Completions API (`POST /v1/chat/completions`), over
+raw HTTP, with streaming, tools and structured answers. The same API is spoken by many
+servers, so one class serves them all: OpenAI itself, and the compatible ones (vLLM,
+LM Studio, llama.cpp's server, Ollama's `/v1`, gateways), with `set_base_url`.
+Import: `import ai_openai` (a package of Koloq packages, `ai/ai_openai`).
+
+```koloq
+var model : ai.Model = ai_openai.OpenAI(env.require("OPENAI_API_KEY"), "gpt-5")
+var local : ai_openai.OpenAI = ai_openai.OpenAI("", "qwen3")      // no key: no Authorization
+local.set_base_url("http://localhost:8000/v1")
+```
+
+What the module does for the caller:
+- the conversation is written as Chat Completions messages: the system prompt first, a tool
+  call as the assistant's `tool_calls` (its arguments as a JSON string), each tool result as
+  a message of role `tool`; a reasoning block is never sent (the API takes none back);
+- a reasoning text the server gives (`reasoning_content`, or `reasoning`) becomes a
+  reasoning block of the reply;
+- a structured answer goes in `response_format` (`json_schema`), its schema closed
+  (`"additionalProperties": false`), and `strict` when every property of every object is
+  required (OpenAI's rule for strict schemas);
+- `max_tokens` is sent as `max_completion_tokens` to OpenAI and as `max_tokens` elsewhere
+  (`set_max_tokens_field`); the temperature only when the settings give one;
+- a refusal (`message.refusal`, or `finish_reason: "content_filter"`) throws
+  `ai.RefusalException`;
+- `429` (but not `insufficient_quota`) and `5xx` are retried (`set_max_retries`, 2 by
+  default), after `retry-after-ms` or `retry-after` when given; then they throw
+  `ai.RateLimitException` or `ai.OverloadedException`. `401` and `403` throw
+  `ai.AuthException`, a context too long `ai.ContextLengthException`, anything else
+  `ai.LlmException`.
+
+The wire format is exposed (`request_body`, `parse_reply`, `error_for`, `OpenAIStream` over
+any reader), so that it can be tested without a network.
+@since 0.1
+#/
+module ai_openai
+
+import root
+import stdext
+import io
+import io.stream
+import text
+import time
+import encoding.json
+import net.url
+import net.http
+import net.sse
+import ai
+import ai.schema
+
+/# The default endpoint, OpenAI's, with its `/v1`. #/
+export const DEFAULT_BASE_URL : string = "https://api.openai.com/v1"
+
+/#
+A model of the Chat Completions API, as an `ai.Model`.
+@since 0.1
+#/
+export class OpenAI implements ai.Model {
+    private val api_key : string
+    private val model_id : string
+    private var base_url : string
+    private var tokens_field : string
+    private var reasoning_effort : string
+    private var stream_usage : bool
+    private var max_retries : int32
+    private var timeout_s : int64
+    private var header_names : array<string>
+    private var header_values : array<string>
+
+    /#
+    @param api_key  The API key, sent as `Authorization: Bearer`; `""` sends none (a local server).
+    @param model    The model's id, as the server names it.
+    #/
+    fn init(api_key : string, model : string) {
+        self.api_key = api_key
+        self.model_id = model
+        self.base_url = DEFAULT_BASE_URL
+        self.tokens_field = "max_completion_tokens"
+        self.reasoning_effort = ""
+        self.stream_usage = true
+        self.max_retries = 2
+        self.timeout_s = 600
+        self.header_names = []
+        self.header_values = []
+    }
+
+    /# @returns The model's id. #/
+    fn name() -> string {
+        return self.model_id
+    }
+
+    /#
+    Where the API is, with its `/v1` and without a trailing `/`: `https://api.openai.com/v1`
+    by default, `http://localhost:8000/v1` for a local server. Another URL than OpenAI's
+    also sends `max_tokens` instead of `max_completion_tokens` (see `set_max_tokens_field`).
+    @param url  The base URL.
+    #/
+    fn set_base_url(url : string) var {
+        self.base_url = url
+        if url == DEFAULT_BASE_URL {
+            self.tokens_field = "max_completion_tokens"
+        } else {
+            self.tokens_field = "max_tokens"
+        }
+    }
+
+    /# @param field The name the limit of the answer's tokens is sent under: `max_completion_tokens` (OpenAI) or `max_tokens` (most compatible servers). #/
+    fn set_max_tokens_field(field : string) var {
+        self.tokens_field = field
+    }
+
+    /# @param effort `reasoning_effort` for a reasoning model (`minimal`, `low`, `medium`, `high`), or `""` to send none. #/
+    fn set_reasoning_effort(effort : string) var {
+        self.reasoning_effort = effort
+    }
+
+    /# @param on Whether a stream asks for its usage (`stream_options.include_usage`, on by default); off for a server that refuses it. #/
+    fn set_stream_usage(on : bool) var {
+        self.stream_usage = on
+    }
+
+    /# @param n How many times a `429` or `5xx` is retried. #/
+    fn set_max_retries(n : int32) var {
+        self.max_retries = n
+    }
+
+    /# @param seconds How long one read of the connection may wait. #/
+    fn set_timeout_seconds(seconds : int64) var {
+        self.timeout_s = seconds
+    }
+
+    /#
+    A header sent with every request (a gateway's own: `OpenAI-Organization`,
+    `HTTP-Referer`...). The same name again replaces the value.
+    @param name   The header's name.
+    @param value  Its value.
+    #/
+    fn set_header(name : string, value : string) var {
+        var i : int32 = 0
+        while i < self.header_names.len() {
+            if self.header_names[i].lower() == name.lower() {
+                self.header_values[i] = value
+                return
+            }
+            i = i + 1
+        }
+        self.header_names.append(name)
+        self.header_values.append(value)
+    }
+
+    fn complete_with(chat : ai.Chat, tools : ai.Toolbox, format : array<ai.schema.Schema>, settings : struct ai.Settings) var -> ai.Reply {
+        val body : encoding.json.JsonValue = request_body(self.model_id, chat, tools, format, settings, false, self.__options())
+        var attempt : int32 = 0
+        while true {
+            var resp : net.http.Response = self.__send(body)
+            if resp.status() == 200 {
+                var r : ai.Reply = parse_reply(encoding.json.parse(resp.text()))
+                __check_refusal(r)
+                return r
+            }
+            var e : ai.LlmException = error_for(resp.status(), __retry_header(resp.headers()), resp.text())
+            if attempt >= self.max_retries or not __retryable(resp.status(), resp.text()) {
+                throw e
+            }
+            __wait(attempt, __retry_header(resp.headers()))
+            attempt = attempt + 1
+        }
+        throw ai.LlmException("unreachable")
+    }
+
+    fn stream_with(chat : ai.Chat, tools : ai.Toolbox, settings : struct ai.Settings) var -> ai.Stream {
+        val body : encoding.json.JsonValue = request_body(self.model_id, chat, tools, [], settings, true, self.__options())
+        var attempt : int32 = 0
+        while true {
+            var resp : net.http.StreamingResponse = self.__send_streaming(body)
+            if resp.status() == 200 {
+                return OpenAIStream(resp)
+            }
+            var text : string = ""
+            try {
+                text = __bytes_text(resp.read_all_bytes())
+            } catch (x : root.Exception) {
+                text = ""
+            }
+            resp.close()
+            var e : ai.LlmException = error_for(resp.status(), __retry_header(resp.headers()), text)
+            if attempt >= self.max_retries or not __retryable(resp.status(), text) {
+                throw e
+            }
+            __wait(attempt, __retry_header(resp.headers()))
+            attempt = attempt + 1
+        }
+        throw ai.LlmException("unreachable")
+    }
+
+    private fn __options() -> Options {
+        return Options(self.tokens_field, self.reasoning_effort, self.stream_usage)
+    }
+
+    // The request sent; a failure to reach the server (refused, timed out, TLS) is an
+    // ai.LlmException, as `ai.Model` promises, not net.http's own.
+    private fn __send(body : encoding.json.JsonValue) -> net.http.Response {
+        try {
+            return self.__client().send(self.__request(body))
+        } catch (e : net.http.HttpException) {
+            throw ai.LlmException("openai: cannot reach " + self.base_url + "/chat/completions" + __detail(e))
+        }
+        throw ai.LlmException("unreachable")
+    }
+
+    private fn __send_streaming(body : encoding.json.JsonValue) -> net.http.StreamingResponse {
+        try {
+            return self.__client().send_streaming(self.__request(body))
+        } catch (e : net.http.HttpException) {
+            throw ai.LlmException("openai: cannot reach " + self.base_url + "/chat/completions" + __detail(e))
+        }
+        throw ai.LlmException("unreachable")
+    }
+
+    private fn __client() -> net.http.Client {
+        var c : net.http.Client = net.http.Client()
+        c.set_timeout(time.Duration.from_seconds(self.timeout_s))
+        return c
+    }
+
+    private fn __request(body : encoding.json.JsonValue) -> net.http.Request {
+        var req : net.http.Request = net.http.Request(net.http.Method.POST, net.url.parse(self.base_url + "/chat/completions"))
+        req.headers().set("content-type", "application/json")
+        if self.api_key.len() > 0 {
+            req.headers().set("authorization", "Bearer " + self.api_key)
+        }
+        var i : int32 = 0
+        while i < self.header_names.len() {
+            req.headers().set(self.header_names[i], self.header_values[i])
+            i = i + 1
+        }
+        req.set_body(encoding.json.stringify(body).encode_utf8())
+        return req
+    }
+}
+
+/#
+What a request carries besides the conversation.
+@since 0.1
+#/
+export class Options {
+    /# The name of the answer's token limit: `max_completion_tokens` or `max_tokens`. #/
+    val tokens_field : string
+    /# `reasoning_effort`, or `""`. #/
+    val reasoning_effort : string
+    /# Whether a stream asks for its usage. #/
+    val stream_usage : bool
+
+    /# @param tokens_field The limit's name. @param reasoning_effort The effort, or `""`. @param stream_usage Whether a stream asks for its usage. #/
+    fn init(tokens_field : string = "max_completion_tokens", reasoning_effort : string = "", stream_usage : bool = true) {
+        self.tokens_field = tokens_field
+        self.reasoning_effort = reasoning_effort
+        self.stream_usage = stream_usage
+    }
+}
+
+fn __detail(e : net.http.HttpException) -> string {
+    if e.message.len() > 0 {
+        return ": " + e.message
+    }
+    return ""
+}
+
+fn __header(h : net.http.Headers, name : string) -> string {
+    if h.has(name) {
+        return h.get(name)
+    }
+    return ""
+}
+
+// `retry-after-ms` (milliseconds, OpenAI's) as `<n>ms`, else `retry-after` (seconds).
+fn __retry_header(h : net.http.Headers) -> string {
+    val ms : string = __header(h, "retry-after-ms")
+    if ms.len() > 0 {
+        return ms.trim() + "ms"
+    }
+    return __header(h, "retry-after")
+}
+
+// A 429 for a spent quota is not retried: waiting does not refill it.
+fn __retryable(status : int32, body : string) -> bool {
+    if status == 429 {
+        return not body.contains("insufficient_quota")
+    }
+    return status >= 500
+}
+
+// The wait the header gives, else 1 s, 2 s, 4 s...; at most 60 s.
+fn __wait(attempt : int32, retry_after : string) {
+    var ms : int64 = __retry_after_ms(retry_after)
+    if ms == 0 {
+        ms = 1000
+        var i : int32 = 0
+        while i < attempt {
+            ms *= 2
+            i = i + 1
+        }
+    }
+    if ms > 60_000 {
+        ms = 60_000
+    }
+    time.sleep(time.Duration.from_millis(ms))
+}
+
+// `<n>ms` in milliseconds, else `<n>` in seconds (its leading digits); 0 when none.
+fn __retry_after_ms(value : string) -> int64 {
+    var s : string = value.trim()
+    var n : int64 = 0
+    var seen : bool = false
+    for var c in s.chars() {
+        if not c.is_digit() {
+            break
+        }
+        n = n * 10 + cast<int64>(cast<int32>(c) - 48)
+        seen = true
+    }
+    if not seen {
+        return 0
+    }
+    if s.ends_with("ms") {
+        return n
+    }
+    return n * 1000
+}
+
+fn __bytes_text(b : array<uint8>) -> string {
+    if b.len() == 0 {
+        return ""
+    }
+    if b.is_valid_utf8() {
+        return b.from_utf8()
+    }
+    return ""
+}
+
+fn __check_refusal(r : ai.Reply) {
+    if r.stop_reason() == ai.StopReason.REFUSAL {
+        throw ai.RefusalException(refusal_text(r.raw()))
+    }
+}
+
+/#
+What a refusal says: the message's `refusal`, when the API gave one.
+@param raw  The API's JSON of the completion.
+@returns    A sentence.
+#/
+export fn refusal_text(raw : encoding.json.JsonValue) -> string {
+    var out : string = "the model declined to answer"
+    val m : encoding.json.JsonValue = __message(raw)
+    val said : string = __str(m, "refusal")
+    if said.len() > 0 {
+        out = out + ": " + said
+    } else if __str(__choice(raw), "finish_reason") == "content_filter" {
+        out = out + " (content_filter)"
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The request.
+// ---------------------------------------------------------------------------
+
+/#
+The JSON body of a Chat Completions request.
+@param model     The model id.
+@param chat      The conversation.
+@param tools     The tools (none: no `tools` field).
+@param format    The schema of a structured answer, or empty.
+@param settings  `max_tokens` (under `options.tokens_field`); the temperature when it is not negative.
+@param stream    Whether the answer is streamed.
+@param options   The token limit's name, the reasoning effort, whether a stream asks for its usage.
+@returns         The body.
+#/
+export fn request_body(model : string, chat : ai.Chat, tools : ai.Toolbox, format : array<ai.schema.Schema>, settings : struct ai.Settings, stream : bool, options : Options) -> encoding.json.JsonValue {
+    var body : encoding.json.JsonValue = encoding.json.json_object()
+    body.set("model", encoding.json.json_string(model))
+    var messages : encoding.json.JsonValue = encoding.json.json_array()
+    if chat.system().len() > 0 {
+        messages.push(__msg("system", chat.system()))
+    }
+    for var m in chat.messages() {
+        __add_message(messages, m)
+    }
+    body.set("messages", messages)
+    if settings.max_tokens > 0 {
+        body.set(options.tokens_field, encoding.json.json_int(cast<int64>(settings.max_tokens)))
+    }
+    if settings.temperature >= 0.0 {
+        body.set("temperature", encoding.json.json_float(settings.temperature))
+    }
+    if options.reasoning_effort.len() > 0 {
+        body.set("reasoning_effort", encoding.json.json_string(options.reasoning_effort))
+    }
+    if not tools.is_empty() {
+        body.set("tools", tools_json(tools))
+    }
+    if format.len() > 0 {
+        val schema : encoding.json.JsonValue = closed_schema(format[0].to_json())
+        var js : encoding.json.JsonValue = encoding.json.json_object()
+        js.set("name", encoding.json.json_string("answer"))
+        js.set("schema", schema)
+        js.set("strict", encoding.json.json_bool(strict_ok(schema)))
+        var rf : encoding.json.JsonValue = encoding.json.json_object()
+        rf.set("type", encoding.json.json_string("json_schema"))
+        rf.set("json_schema", js)
+        body.set("response_format", rf)
+    }
+    if stream {
+        body.set("stream", encoding.json.json_bool(true))
+        if options.stream_usage {
+            var so : encoding.json.JsonValue = encoding.json.json_object()
+            so.set("include_usage", encoding.json.json_bool(true))
+            body.set("stream_options", so)
+        }
+    }
+    return body
+}
+
+/#
+The tools as Chat Completions declares them: `{"type": "function", "function": {name,
+description, parameters}}` each.
+@param tools  The toolbox.
+@returns      The JSON array.
+#/
+export fn tools_json(tools : ai.Toolbox) -> encoding.json.JsonValue {
+    var list : encoding.json.JsonValue = encoding.json.json_array()
+    for var t in tools.tools() {
+        var f : encoding.json.JsonValue = encoding.json.json_object()
+        f.set("name", encoding.json.json_string(t.name()))
+        f.set("description", encoding.json.json_string(t.description()))
+        f.set("parameters", t.input_schema().to_json())
+        var d : encoding.json.JsonValue = encoding.json.json_object()
+        d.set("type", encoding.json.json_string("function"))
+        d.set("function", f)
+        list.push(d)
+    }
+    return list
+}
+
+fn __msg(role : string, content : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("role", encoding.json.json_string(role))
+    o.set("content", encoding.json.json_string(content))
+    return o
+}
+
+// One message of the conversation, as one or more Chat Completions messages: a user's text,
+// then one `tool` message per tool result; an assistant's text and tool calls in one
+// message. Reasoning blocks are not sent.
+fn __add_message(var messages : encoding.json.JsonValue, m : ai.Message) {
+    var text_parts : array<string> = []
+    var calls : encoding.json.JsonValue = encoding.json.json_array()
+    for var b in m.blocks() {
+        if b.kind() == ai.BlockKind.TEXT {
+            text_parts.append(b.text())
+        } else if b.kind() == ai.BlockKind.TOOL_CALL {
+            val c : ai.ToolCall = b.call()
+            var f : encoding.json.JsonValue = encoding.json.json_object()
+            f.set("name", encoding.json.json_string(c.name()))
+            var args : encoding.json.JsonValue = c.args()
+            if not args.is_object() {
+                args = encoding.json.json_object()
+            }
+            f.set("arguments", encoding.json.json_string(encoding.json.stringify(args)))
+            var call : encoding.json.JsonValue = encoding.json.json_object()
+            call.set("id", encoding.json.json_string(c.id()))
+            call.set("type", encoding.json.json_string("function"))
+            call.set("function", f)
+            calls.push(call)
+        } else if b.kind() == ai.BlockKind.TOOL_RESULT {
+            val r : ai.ToolResult = b.result()
+            var content : string = r.content()
+            if r.is_error() {
+                content = "error: " + content
+            }
+            var t : encoding.json.JsonValue = __msg("tool", content)
+            t.set("tool_call_id", encoding.json.json_string(r.call_id()))
+            messages.push(t)
+        }
+    }
+    val joined : string = text_parts.join("")
+    if m.role() == ai.Role.ASSISTANT {
+        if joined.len() == 0 and calls.len() == 0 {
+            return
+        }
+        var o : encoding.json.JsonValue = encoding.json.json_object()
+        o.set("role", encoding.json.json_string("assistant"))
+        if joined.len() > 0 {
+            o.set("content", encoding.json.json_string(joined))
+        } else {
+            o.set("content", encoding.json.json_null())
+        }
+        if calls.len() > 0 {
+            o.set("tool_calls", calls)
+        }
+        messages.push(o)
+    } else if joined.len() > 0 {
+        messages.push(__msg("user", joined))
+    }
+}
+
+/#
+A JSON Schema with `"additionalProperties": false` on every object, as structured answers
+require.
+@param s  The schema.
+@returns  A copy, closed.
+#/
+export fn closed_schema(s : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if s.is_array() {
+        var a : encoding.json.JsonValue = encoding.json.json_array()
+        var i : int32 = 0
+        while i < s.len() {
+            a.push(closed_schema(s[i]))
+            i = i + 1
+        }
+        return a
+    }
+    if not s.is_object() {
+        return s
+    }
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    for var k in s.keys() {
+        o.set(k, closed_schema(s[k]))
+    }
+    if s.has("type") and s["type"].is_string() and s["type"].as_string() == "object" and not s.has("additionalProperties") {
+        o.set("additionalProperties", encoding.json.json_bool(false))
+    }
+    return o
+}
+
+/#
+Whether a schema can be strict: every property of every object is in its `required`
+(OpenAI refuses a strict schema with an optional property).
+@param s  The schema (closed).
+@returns  `true` when it can.
+#/
+export fn strict_ok(s : encoding.json.JsonValue) -> bool {
+    if s.is_array() {
+        var i : int32 = 0
+        while i < s.len() {
+            if not strict_ok(s[i]) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if not s.is_object() {
+        return true
+    }
+    if s.has("properties") and s["properties"].is_object() {
+        val props : encoding.json.JsonValue = s["properties"]
+        var needed : array<string> = []
+        if s.has("required") and s["required"].is_array() {
+            val r : encoding.json.JsonValue = s["required"]
+            var i : int32 = 0
+            while i < r.len() {
+                if r[i].is_string() {
+                    needed.append(r[i].as_string())
+                }
+                i = i + 1
+            }
+        }
+        for var k in props.keys() {
+            if not needed.contains(k) {
+                return false
+            }
+        }
+    }
+    for var k in s.keys() {
+        if not strict_ok(s[k]) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The reply.
+// ---------------------------------------------------------------------------
+
+fn __choice(doc : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    if doc.is_object() and doc.has("choices") and doc["choices"].is_array() and doc["choices"].len() > 0 {
+        return doc["choices"][0]
+    }
+    return encoding.json.json_null()
+}
+
+fn __message(doc : encoding.json.JsonValue) -> encoding.json.JsonValue {
+    val c : encoding.json.JsonValue = __choice(doc)
+    if c.is_object() and c.has("message") and c["message"].is_object() {
+        return c["message"]
+    }
+    return encoding.json.json_null()
+}
+
+/#
+The arguments of a tool call, from the JSON string the API gives them as.
+@param text  The `arguments` string.
+@returns     The object; `{}` for an empty string; `null` when it is not JSON (cut, malformed),
+             which `ai.run_tools` reports to the model as invalid arguments.
+#/
+export fn parse_arguments(text : string) -> encoding.json.JsonValue {
+    if text.trim().len() == 0 {
+        return encoding.json.json_object()
+    }
+    try {
+        return encoding.json.parse(text)
+    } catch (e : encoding.json.JsonException) {
+        return encoding.json.json_null()
+    }
+    return encoding.json.json_null()
+}
+
+/#
+The reply of a Chat Completions response (its first choice).
+@param doc  The response's JSON.
+@returns    The reply: the reasoning text if any, the text, then the tool calls.
+@throws ai.LlmException  When the JSON is not a completion.
+#/
+export fn parse_reply(doc : encoding.json.JsonValue) -> ai.Reply {
+    val m : encoding.json.JsonValue = __message(doc)
+    if not m.is_object() {
+        throw ai.LlmException("openai: the response is not a completion")
+    }
+    var blocks : array<ai.Block> = []
+    val reasoning : string = __reasoning(m)
+    if reasoning.len() > 0 {
+        blocks.append(ai.Block.of_thinking(reasoning))
+    }
+    val content : string = __str(m, "content")
+    if content.len() > 0 {
+        blocks.append(ai.Block.of_text(content))
+    }
+    if m.has("tool_calls") and m["tool_calls"].is_array() {
+        val calls : encoding.json.JsonValue = m["tool_calls"]
+        var i : int32 = 0
+        while i < calls.len() {
+            val c : encoding.json.JsonValue = calls[i]
+            var f : encoding.json.JsonValue = encoding.json.json_object()
+            if c.has("function") and c["function"].is_object() {
+                f = c["function"]
+            }
+            blocks.append(ai.Block.of_call(ai.ToolCall(__str(c, "id"), __str(f, "name"), parse_arguments(__str(f, "arguments")))))
+            i = i + 1
+        }
+    }
+    var reason : enum ai.StopReason = stop_reason(__str(__choice(doc), "finish_reason"))
+    if __str(m, "refusal").len() > 0 {
+        reason = ai.StopReason.REFUSAL
+    }
+    val msg : ai.Message = ai.Message(ai.Role.ASSISTANT, blocks)
+    return ai.Reply(msg, reason, __usage(doc), doc)
+}
+
+fn __reasoning(m : encoding.json.JsonValue) -> string {
+    val a : string = __str(m, "reasoning_content")
+    if a.len() > 0 {
+        return a
+    }
+    return __str(m, "reasoning")
+}
+
+fn __usage(doc : encoding.json.JsonValue) -> ai.Usage {
+    if doc.is_object() and doc.has("usage") and doc["usage"].is_object() {
+        val u : encoding.json.JsonValue = doc["usage"]
+        return ai.Usage(__int(u, "prompt_tokens"), __int(u, "completion_tokens"))
+    }
+    return ai.Usage(0, 0)
+}
+
+/#
+The stop reason of the API's name for it.
+@param name  `stop`, `length`, `tool_calls`, `function_call`, `content_filter`, or another.
+@returns     The `ai.StopReason` (`OTHER` for any other).
+#/
+export fn stop_reason(name : string) -> enum ai.StopReason {
+    if name == "stop" { return ai.StopReason.END_TURN }
+    if name == "length" { return ai.StopReason.MAX_TOKENS }
+    if name == "tool_calls" or name == "function_call" { return ai.StopReason.TOOL_USE }
+    if name == "content_filter" { return ai.StopReason.REFUSAL }
+    return ai.StopReason.OTHER
+}
+
+fn __str(o : encoding.json.JsonValue, key : string) -> string {
+    if o.is_object() and o.has(key) and o[key].is_string() {
+        return o[key].as_string()
+    }
+    return ""
+}
+
+fn __int(o : encoding.json.JsonValue, key : string) -> int64 {
+    if o.is_object() and o.has(key) and o[key].is_int() {
+        return o[key].as_int()
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------
+
+/#
+The exception of an error response.
+@param status       The HTTP status.
+@param retry_after  The wait the server asked for: `<n>ms` (`retry-after-ms`) or `<n>` seconds (`retry-after`), or `""`.
+@param body         The response's body (`{"error": {"message", "type", "code"}}`; some
+                    compatible servers give `{"error": "text"}` or `{"message": …}`).
+@returns            `RateLimitException` (429, not a spent quota), `OverloadedException`
+                    (5xx), `AuthException` (401, 403), `ContextLengthException`
+                    (`context_length_exceeded`, 413), else `LlmException`; the message names
+                    the API's error code or type.
+#/
+export fn error_for(status : int32, retry_after : string, body : string) -> ai.LlmException {
+    var kind : string = ""
+    var message : string = body
+    try {
+        val doc : encoding.json.JsonValue = encoding.json.parse(body)
+        if doc.is_object() and doc.has("error") {
+            val e : encoding.json.JsonValue = doc["error"]
+            if e.is_object() {
+                kind = __str(e, "code")
+                if kind.len() == 0 {
+                    kind = __str(e, "type")
+                }
+                message = __str(e, "message")
+            } else if e.is_string() {
+                message = e.as_string()
+            }
+        } else if doc.is_object() and doc.has("message") {
+            message = __str(doc, "message")
+        }
+    } catch (e : encoding.json.JsonException) {
+        kind = ""
+    }
+    return __exception(status, kind, message, __retry_after_ms(retry_after))
+}
+
+fn __exception(status : int32, kind : string, message : string, retry_ms : int64) -> ai.LlmException {
+    var text : string = "openai"
+    if status > 0 {
+        text = text + " " + status.to_string()
+    }
+    if kind.len() > 0 {
+        text = text + " " + kind
+    }
+    text = text + ": " + message
+    if kind == "context_length_exceeded" or status == 413 or message.contains("maximum context length") {
+        return ai.ContextLengthException(text)
+    }
+    if (status == 429 or kind == "rate_limit_exceeded") and kind != "insufficient_quota" {
+        return ai.RateLimitException(text, retry_ms)
+    }
+    if status >= 500 or kind == "server_error" {
+        return ai.OverloadedException(text)
+    }
+    if status == 401 or status == 403 or kind == "invalid_api_key" {
+        return ai.AuthException(text)
+    }
+    return ai.LlmException(text)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming.
+// ---------------------------------------------------------------------------
+
+/#
+A streamed reply: the chunks of a Chat Completions stream (server-sent events, `data:
+[DONE]` at the end), normalized to `ai.Event`, and the whole reply put together as they
+arrive.
+@since 0.1
+#/
+export class OpenAIStream extends ai.Stream {
+    private var sse : iterator<struct net.sse.Event>
+    private var response : array<net.http.StreamingResponse>
+    private var closed : bool
+    private var ended : bool
+    private var text_out : string
+    private var reasoning_out : string
+    // The tool calls, by their index in the stream: id, name, arguments as they arrive.
+    private var call_ids : array<string>
+    private var call_names : array<string>
+    private var call_args : array<string>
+    private var stop_name : string
+    private var refusal : string
+    private var input_tokens : int64
+    private var output_tokens : int64
+    private var first : encoding.json.JsonValue
+    // Events a chunk gave beyond the one returned: given by the next calls.
+    private var queued : array<struct ai.Event>
+
+    /# @param response The response, status 200; its body is read as the chunks arrive. #/
+    fn init(var response : net.http.StreamingResponse) {
+        super.init()
+        self.response = [response]
+        self.__start(response.body_reader())
+    }
+
+    /# @param reader A text of server-sent events (a test, a recording). #/
+    fn init(reader : io.stream.Reader) {
+        super.init()
+        self.response = []
+        self.__start(reader)
+    }
+
+    private fn __start(reader : io.stream.Reader) var {
+        self.sse = net.sse.events(reader)
+        self.closed = false
+        self.ended = false
+        self.text_out = ""
+        self.reasoning_out = ""
+        self.call_ids = []
+        self.call_names = []
+        self.call_args = []
+        self.stop_name = ""
+        self.refusal = ""
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.first = encoding.json.json_null()
+        self.queued = []
+    }
+
+    override fn next_event(var out : array<struct ai.Event>) var -> bool {
+        if self.queued.len() > 0 {
+            out[0] = self.queued[0]
+            var rest : array<struct ai.Event> = []
+            var i : int32 = 1
+            while i < self.queued.len() {
+                rest.append(self.queued[i])
+                i = i + 1
+            }
+            self.queued = rest
+            return true
+        }
+        if self.closed or self.ended {
+            return false
+        }
+        for var ev in self.sse {
+            if ev.data.len() == 0 {
+                continue
+            }
+            if ev.data.trim() == "[DONE]" {
+                self.ended = true
+                out[0] = { kind: ai.EventKind.STOP, text: "", tool_id: "", tool_name: "" }
+                return true
+            }
+            var doc : encoding.json.JsonValue = encoding.json.json_null()
+            try {
+                doc = encoding.json.parse(ev.data)
+            } catch (e : encoding.json.JsonException) {
+                throw ai.LlmException("openai: a chunk that is not JSON: " + ev.data)
+            }
+            self.__on(doc)
+            if self.queued.len() > 0 {
+                return self.next_event(out)
+            }
+        }
+        // A server that ends without [DONE] after a finish_reason: the stream is complete.
+        if self.stop_name.len() > 0 {
+            self.ended = true
+            out[0] = { kind: ai.EventKind.STOP, text: "", tool_id: "", tool_name: "" }
+            return true
+        }
+        // Thrown once; `reply()` then gives what arrived.
+        self.ended = true
+        throw ai.OverloadedException("openai: the stream ended before its last chunk")
+    }
+
+    // One chunk: its events queued.
+    private fn __on(doc : encoding.json.JsonValue) var {
+        if doc.is_object() and doc.has("error") {
+            self.ended = true
+            throw error_for(0, "", encoding.json.stringify(doc))
+        }
+        if not self.first.is_object() and doc.is_object() {
+            self.first = doc
+        }
+        if doc.is_object() and doc.has("usage") and doc["usage"].is_object() {
+            val u : encoding.json.JsonValue = doc["usage"]
+            self.input_tokens = __int(u, "prompt_tokens")
+            self.output_tokens = __int(u, "completion_tokens")
+        }
+        val c : encoding.json.JsonValue = __choice(doc)
+        if not c.is_object() {
+            return
+        }
+        if c.has("finish_reason") and c["finish_reason"].is_string() {
+            self.stop_name = c["finish_reason"].as_string()
+        }
+        if not c.has("delta") or not c["delta"].is_object() {
+            return
+        }
+        val d : encoding.json.JsonValue = c["delta"]
+        val r : string = __reasoning(d)
+        if r.len() > 0 {
+            self.reasoning_out = self.reasoning_out + r
+            self.queued.append({ kind: ai.EventKind.THINKING, text: r, tool_id: "", tool_name: "" })
+        }
+        val t : string = __str(d, "content")
+        if t.len() > 0 {
+            self.text_out = self.text_out + t
+            self.queued.append({ kind: ai.EventKind.TEXT, text: t, tool_id: "", tool_name: "" })
+        }
+        val refused : string = __str(d, "refusal")
+        if refused.len() > 0 {
+            self.refusal = self.refusal + refused
+        }
+        if d.has("tool_calls") and d["tool_calls"].is_array() {
+            val calls : encoding.json.JsonValue = d["tool_calls"]
+            var i : int32 = 0
+            while i < calls.len() {
+                self.__on_call(calls[i], i)
+                i = i + 1
+            }
+        }
+    }
+
+    // A piece of a tool call: its index says which; the first piece of one gives its id and name.
+    private fn __on_call(piece : encoding.json.JsonValue, position : int32) var {
+        var index : int32 = position
+        if piece.has("index") and piece["index"].is_int() {
+            index = cast<int32>(piece["index"].as_int())
+        }
+        var f : encoding.json.JsonValue = encoding.json.json_object()
+        if piece.has("function") and piece["function"].is_object() {
+            f = piece["function"]
+        }
+        while self.call_ids.len() <= index {
+            self.call_ids.append("")
+            self.call_names.append("")
+            self.call_args.append("")
+        }
+        val id : string = __str(piece, "id")
+        val name : string = __str(f, "name")
+        val starts : bool = self.call_names[index].len() == 0 and name.len() > 0
+        if id.len() > 0 {
+            self.call_ids[index] = id
+        }
+        if name.len() > 0 {
+            self.call_names[index] = name
+        }
+        if self.call_ids[index].len() == 0 {
+            self.call_ids[index] = "call_" + index.to_string()
+        }
+        if starts {
+            self.queued.append({ kind: ai.EventKind.TOOL_CALL_START, text: "", tool_id: self.call_ids[index], tool_name: name })
+        }
+        val args : string = __str(f, "arguments")
+        if args.len() > 0 {
+            self.call_args[index] = self.call_args[index] + args
+            self.queued.append({ kind: ai.EventKind.TOOL_INPUT_DELTA, text: args, tool_id: self.call_ids[index], tool_name: "" })
+        }
+    }
+
+    override fn finish() -> ai.Reply {
+        var blocks : array<ai.Block> = []
+        if self.reasoning_out.len() > 0 {
+            blocks.append(ai.Block.of_thinking(self.reasoning_out))
+        }
+        if self.text_out.len() > 0 {
+            blocks.append(ai.Block.of_text(self.text_out))
+        }
+        var i : int32 = 0
+        while i < self.call_ids.len() {
+            blocks.append(ai.Block.of_call(ai.ToolCall(self.call_ids[i], self.call_names[i], parse_arguments(self.call_args[i]))))
+            i = i + 1
+        }
+        var raw : encoding.json.JsonValue = encoding.json.json_object()
+        if self.first.is_object() {
+            raw = clone self.first
+        }
+        var reason : enum ai.StopReason = stop_reason(self.stop_name)
+        if self.refusal.len() > 0 {
+            var m : encoding.json.JsonValue = encoding.json.json_object()
+            m.set("refusal", encoding.json.json_string(self.refusal))
+            var ch : encoding.json.JsonValue = encoding.json.json_object()
+            ch.set("message", m)
+            var choices : encoding.json.JsonValue = encoding.json.json_array()
+            choices.push(ch)
+            raw.set("choices", choices)
+            reason = ai.StopReason.REFUSAL
+        }
+        val r : ai.Reply = ai.Reply(ai.Message(ai.Role.ASSISTANT, blocks), reason, ai.Usage(self.input_tokens, self.output_tokens), raw)
+        __check_refusal(r)
+        return r
+    }
+
+    /# Closes the connection; the stream ends there. Idempotent. #/
+    override fn close() var {
+        if not self.closed {
+            self.closed = true
+            if self.response.len() > 0 {
+                self.response[0].close()
+            }
+        }
+    }
+}

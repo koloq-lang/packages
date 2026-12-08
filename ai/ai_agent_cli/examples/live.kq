@@ -1,0 +1,63 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+A check against a real CLI (not a test: it runs the assistant on the person's account).
+    kqvm target/examples/live.kqx [claude|agy] [folder]
+Two turns in one session: a file read with the Read tool (Claude) or the assistant's own tool
+(Antigravity), then a second turn that needs the first; then the session is closed and
+resumed by its id.
+*/
+
+program live
+
+import io
+import os
+import fs
+import io.file
+import ai_agent_cli
+
+class Printer extends ai_agent_cli.Watcher {
+    fn init() {
+        super.init()
+    }
+    override fn on_step(step : ai_agent_cli.Step) var {
+        io.println("  step " + step.n.to_string() + ": " + step.tool + " [" + step.label + "] " + ai_agent_cli.status_name(step.status))
+    }
+    override fn on_log(line : string) var {
+        io.println("  log: " + line)
+    }
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    var command : string = "claude"
+    if args.len() > 1 {
+        command = args[1]
+    }
+    var dir : string = fs.real_path(".") + "/target/live-work"
+    if args.len() > 2 {
+        dir = args[2]
+    }
+    fs.mkdir_all(dir)
+    io.file.write_file(dir + "/note.txt", "The secret word is: lighthouse.\n")
+    var opts : ai_agent_cli.Options = ai_agent_cli.Options(command)
+    opts.cwd = dir
+    if opts.dialect == ai_agent_cli.Dialect.CLAUDE {
+        opts.set_tools("Read")
+        opts.allowed = ["Read"]
+    }
+    var s : ai_agent_cli.Session = ai_agent_cli.Session(opts)
+    var w : Printer = Printer()
+    var a : ai_agent_cli.TurnOutcome = s.turn("Read the file note.txt in the current directory and tell me the secret word, in one short sentence.", w)
+    io.println("turn 1: " + a.status_text() + " [" + a.answer + "] steps=" + a.steps.len().to_string() + " error=[" + a.error + "]")
+    var b : ai_agent_cli.TurnOutcome = s.turn("Now say only that word, in capitals.", w)
+    io.println("turn 2: " + b.status_text() + " [" + b.answer + "]")
+    val id : string = s.session_id()
+    s.close()
+    var again : ai_agent_cli.Session = ai_agent_cli.Session(opts, id)
+    var c : ai_agent_cli.TurnOutcome = again.turn("What was the secret word, in lower case? One word.", w)
+    io.println("resumed " + id + ": " + c.status_text() + " [" + c.answer + "]")
+    again.close()
+    return 0
+}

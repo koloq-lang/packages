@@ -1,0 +1,63 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+A check against the real API (not a test: it needs ANTHROPIC_API_KEY and costs a few
+tokens): one reply, then one streamed reply, then the tool loop.
+    kqc examples/live.kq -l target/debug -d target/examples -kqx live && kqvm target/examples/live.kqx
+*/
+
+program live
+
+import io
+import env
+import encoding.json
+import ai
+import ai.schema
+import ai_anthropic
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.", ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args["a"].as_int() + args["b"].as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+fn main() -> int32 {
+    var claude : ai_anthropic.Claude = ai_anthropic.Claude(env.require("ANTHROPIC_API_KEY"), model="claude-opus-5-5")
+    claude.set_effort("low")
+    var model : ai.Model = claude
+    try {
+        var chat : ai.Chat = ai.Chat(system="Answer in one short sentence.")
+        chat.user("What is an actor, in concurrent programming?")
+        var r : ai.Reply = model.complete(chat)
+        io.println("reply: " + r.text())
+        io.println("  tokens: {r.usage().input_tokens} in, {r.usage().output_tokens} out")
+
+        chat.append(r)
+        chat.user("Say the same in French.")
+        var s : ai.Stream = model.stream(chat)
+        io.print("stream: ")
+        for var piece in s.text() {
+            io.print(piece)
+            io.flush()
+        }
+        io.println()
+        var whole : ai.Reply = s.reply()
+        io.println("  tokens: {whole.usage().input_tokens} in, {whole.usage().output_tokens} out")
+
+        var tools : ai.Toolbox = ai.Toolbox()
+        tools.add(AddTool())
+        var tchat : ai.Chat = ai.Chat(system="Use the add tool for arithmetic. Answer in one short sentence.")
+        tchat.user("What is 1234 + 4321?")
+        var t : ai.Reply = ai.run_tools(model, tchat, tools, max_turns=4)
+        io.println("tools: " + t.text() + " (" + tchat.messages().len().to_string() + " messages)")
+    } catch (e : ai.LlmException) {
+        io.eprintln("failed: " + e.message)
+        return 1
+    }
+    return 0
+}

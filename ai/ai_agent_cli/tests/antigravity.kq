@@ -1,0 +1,133 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_agent_cli.Session on the Antigravity dialect (agy), against tests/fixtures/fake-agy:
+turns in one process, the conversation id and its resumption,
+steps matched by tool name, a denied command (blocked, its rule), a refusal reported only in
+denied_actions (the calls that never ended), a failed turn, a turn with grants in the
+settings file, and the command line.
+*/
+
+program antigravity
+
+import io
+import os
+import fs
+import io.file
+import encoding.json
+import ai_agent_cli
+
+class Recorder extends ai_agent_cli.Watcher {
+    var log : array<string>
+    var steps : array<string>
+    var stderr_seen : bool
+    var stop_after_step : bool
+    var stop : bool
+    fn init() {
+        super.init()
+        self.log = []
+        self.steps = []
+        self.stderr_seen = false
+        self.stop_after_step = false
+        self.stop = false
+    }
+    override fn on_step(step : ai_agent_cli.Step) var {
+        self.steps.append(step.n.to_string() + " " + step.tool + " " + step.kind + " [" + step.label + "] " + ai_agent_cli.status_name(step.status))
+        if self.stop_after_step {
+            self.stop = true
+        }
+    }
+    override fn on_stderr(text : string) var {
+        self.stderr_seen = true
+    }
+    override fn on_log(line : string) var {
+        self.log.append(line)
+    }
+    override fn should_stop() var -> bool {
+        return self.stop
+    }
+}
+
+fn fixtures() -> string {
+    if fs.exists("tests/fixtures/fake-agy") {
+        return fs.real_path("tests/fixtures")
+    }
+    // target/debug/tests/antigravity/antigravity.kqx -> the package
+    var p : string = fs.real_path(os.args()[0])
+    var k : int32 = 0
+    while k < 5 {
+        var i : int32 = p.len() - 1
+        while i > 0 and p[i] != '/' {
+            i = i - 1
+        }
+        p = p.substring(0, i)
+        k = k + 1
+    }
+    return p + "/tests/fixtures"
+}
+
+fn show(name : string, o : ai_agent_cli.TurnOutcome) {
+    var failure : string = ""
+    if o.failure == ai_agent_cli.Failure.CLI_ERROR { failure = " CLI_ERROR" }
+    if o.failure == ai_agent_cli.Failure.EXITED { failure = " EXITED" }
+    if o.failure == ai_agent_cli.Failure.TIMED_OUT { failure = " TIMED_OUT" }
+    if o.failure == ai_agent_cli.Failure.START_FAILED { failure = " START_FAILED" }
+    var answer : string = o.answer
+    if answer.contains(" of pid ") {
+        answer = answer.substring(0, answer.find(" of pid "))
+    }
+    var id : string = o.session_id
+    if id.starts_with("conv-fake-") {
+        id = "conv-fake-<pid>"
+    }
+    io.println(name + ": " + o.status_text() + failure + " [" + answer.replace("\n", " / ") + "] error=[" + o.error + "] rules=[" + o.denied_rules.join(", ") + "] steps=" + o.steps.len().to_string() + " id=" + id)
+}
+
+fn main() -> int32 {
+    val fx : string = fixtures()
+    var opts : ai_agent_cli.Options = ai_agent_cli.Options(fx + "/fake-agy")
+    opts.extra_args = ["--model", "flash"]
+    val settings : string = fs.real_path(".") + "/target/agy-settings.json"
+    opts.antigravity_settings = settings
+    io.println("dialect: {opts.dialect == ai_agent_cli.Dialect.ANTIGRAVITY}")
+    var s : ai_agent_cli.Session = ai_agent_cli.Session(opts)
+    var w : Recorder = Recorder()
+
+    var a : ai_agent_cli.TurnOutcome = s.turn("hello", w)
+    show("first", a)
+    val conv : string = s.session_id()
+    io.println("conversation from the CLI: {conv.starts_with(\"conv-fake-\")}")
+    var who : ai_agent_cli.TurnOutcome = s.turn("WHOAMI", w)
+    io.println("whoami: " + who.answer.substring(who.answer.find("| args:"), who.answer.len()))
+
+    w.steps = []
+    var t : ai_agent_cli.TurnOutcome = s.turn("TOOLS", w)
+    show("tools", t)
+    io.println("  " + w.steps.join("\n  "))
+
+    w.steps = []
+    var d : ai_agent_cli.TurnOutcome = s.turn("DENY", w)
+    show("deny", d)
+    io.println("  " + w.steps.join("\n  "))
+
+    w.steps = []
+    var c : ai_agent_cli.TurnOutcome = s.turn("CANCEL", w)
+    show("cancel", c)
+    io.println("  " + w.steps.join("\n  "))
+
+    var f : ai_agent_cli.TurnOutcome = s.turn("FAIL", w)
+    show("fail", f)
+
+    // Granted for one turn through the settings file, then taken back.
+    var g : ai_agent_cli.TurnOutcome = s.turn_with_grants("WHOAMI granted permission", c.denied_rules, w)
+    show("granted", g)
+    io.println("  settings removed after: {not fs.exists(settings)}")
+
+    // A new process resumes the conversation with --conversation.
+    s.close()
+    var r : ai_agent_cli.TurnOutcome = s.turn("WHOAMI", w)
+    io.println("resumed: {r.answer.contains(\"--conversation \" + conv)} {s.session_id() == conv}")
+    s.close()
+    return 0
+}

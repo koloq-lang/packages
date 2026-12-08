@@ -1,0 +1,13 @@
+[package]
+name = "ai_agent_cli"
+version = "0.2.1"
+edition = 1
+language = "kq"
+description = "Drives the command-line programs of AI assistants (Claude Code, Antigravity) as stream-json sessions, or any agent through the Agent Client Protocol, for the ai module"
+license = "MIT OR Apache-2.0"
+targets = [
+    "kqs",
+]
+
+[resolution]
+allow_global_libs = false

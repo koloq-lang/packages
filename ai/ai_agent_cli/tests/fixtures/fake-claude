@@ -1,0 +1,58 @@
+#!/bin/sh
+# Copyright (c) 2026 Koloq contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Stand-in for `claude -p --input-format stream-json --output-format stream-json --verbose`:
+# Claude Code event format, one result per stdin line. A prompt containing DENY gets
+# a Bash call refused, with a shell redirection that needs its own Edit rule; TOOLS
+# reads, edits, then fails a command.
+# With FAKE_CLAUDE_ARGS set, its arguments are written there, one per line. Added for
+# ai_agent_cli: ERR (an is_error result), DIE (exits during the turn), SILENT (never answers),
+# SLOW (a tool call, 3 s of silence, then the answer), LIMIT (a rate_limit_event before the
+# answer); a line on stderr per turn.
+if [ -n "$FAKE_CLAUDE_ARGS" ]; then
+    for a in "$@"; do printf '%s\n' "$a"; done > "$FAKE_CLAUDE_ARGS"
+fi
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    printf '{"type":"system","subtype":"init","session_id":"sess-fake"}\n'
+    echo "fake-claude: turn $n" >&2
+    case "$line" in
+    *LIMIT*)
+        printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1796655600,"rateLimitType":"seven_day","utilization":0.94,"unifiedWindows":{"seven_day":{"utilization":0.94,"resetsAt":1796655600,"status":"allowed_warning"}}},"session_id":"sess-fake"}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"limited","session_id":"sess-fake","permission_denials":[]}\n'
+        ;;
+    *ERR*)
+        printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: overloaded","session_id":"sess-fake","permission_denials":[]}\n'
+        ;;
+    *DIE*)
+        exit 3
+        ;;
+    *SILENT*)
+        sleep 30
+        ;;
+    *SLOW*)
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"sleep 3"}}]}}\n'
+        sleep 3
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":""}]}}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"slow done","session_id":"sess-fake","permission_denials":[]}\n'
+        ;;
+    *DENY*)
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","is_error":true,"content":"Output redirection to %s needs approval."}]}}\n' "'/tmp/out.txt'"
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"d1","name":"Bash","input":{"command":"echo hi > /tmp/out.txt"}}]}}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sess-fake","permission_denials":[{"tool_name":"Bash","tool_use_id":"d1","tool_input":{"command":"echo hi > /tmp/out.txt"}}]}\n'
+        ;;
+    *TOOLS*)
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"%s/README.md"}}]}}\n' "$(pwd -P)"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"secret file content"}]}}\n'
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"%s/src/a.txt","old_string":"x","new_string":"y"}}]}}\n' "$(pwd -P)"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}\n'
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"make test"}}]}}\n'
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","is_error":true,"content":"command output"}]}}\n'
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"tools done","session_id":"sess-fake","permission_denials":[]}\n'
+        ;;
+    *)
+        printf '{"type":"result","subtype":"success","is_error":false,"result":"turn %d of pid %d: réglé","session_id":"sess-fake","permission_denials":[]}\n' "$n" "$$"
+        ;;
+    esac
+done

@@ -1,0 +1,168 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_agent_cli's ACP dialect against an ACP agent: this same program started again with
+`agent` (an ai.acp.Server of ai.Agents on a mock model). A session in a folder with an MCP
+server, a turn, a turn whose tool call the watcher allows (a step done), one it refuses
+(a step denied), a turn stopped by should_stop while a permission waits, then the
+session closed and started again (the agent cannot resume: a new conversation).
+*/
+
+program acp
+
+import io
+import fs
+import os
+import encoding.json
+import ai
+import ai.schema
+import ai.testing
+import ai.acp
+import ai_agent_cli
+
+/# Writes a file: it only says what it would write. #/
+class WriteTool extends ai.ToolBase {
+    fn init() {
+        var input : ai.schema.Schema = ai.schema.object()
+        _ = input.field("path", ai.schema.text())
+        super.init("write_file", "Writes a file.", input)
+    }
+
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        return ai.ToolResult.text("wrote " + args["path"].as_string())
+    }
+}
+
+/# Asks before every write. #/
+class AskingLoop extends ai.AgentLoop {
+    fn init(var model : ai.Model) {
+        super.init(model, "")
+    }
+
+    override fn on_tool_call(call : ai.ToolCall) var -> bool {
+        return false
+    }
+}
+
+fn path_arg(p : string) -> encoding.json.JsonValue {
+    var o : encoding.json.JsonValue = encoding.json.json_object()
+    o.set("path", encoding.json.json_string(p))
+    return o
+}
+
+fn make_agent(s : ai.acp.SessionInfo) -> ai.Agent {
+    var names : array<string> = []
+    for var m in s.mcp_servers() {
+        names.append(m.name + " " + m.command + " " + m.args.join(" "))
+    }
+    var model : ai.testing.MockModel = ai.testing.MockModel()
+    val folder : string = fs.real_path(s.cwd()).ends_with("acp_work") ? "the work folder" : s.cwd()
+    model.add_text("in " + folder + " with " + names.join("; "))
+    model.add_tool_call("write_file", path_arg("a.md"))
+    model.add_text("Wrote a.md.")
+    model.add_tool_call("write_file", path_arg("b.md"))
+    model.add_text("Left b.md alone.")
+    model.add_tool_call("write_file", path_arg("c.md"))
+    model.add_text("never reached")
+    model.add_text("a new conversation")
+    var loop : AskingLoop = AskingLoop(model)
+    loop.add_tool(WriteTool())
+    return spawn<ai.Agent>(mov loop)
+}
+
+/# Records the steps and the log; answers permissions with `answer`; stops at a permission when asked. #/
+class Recorder extends ai_agent_cli.Watcher {
+    var lines : array<string>
+    var answer : string
+    var stop_at_permission : bool
+    var stopping : bool
+
+    fn init(answer : string, stop_at_permission : bool) {
+        super.init()
+        self.lines = []
+        self.answer = answer
+        self.stop_at_permission = stop_at_permission
+        self.stopping = false
+    }
+
+    override fn on_step(step : ai_agent_cli.Step) var {
+        self.lines.append("step " + step.n.to_string() + " " + step.tool + " " + step.kind + " " + step.file + " " + ai_agent_cli.status_name(step.status))
+    }
+
+    override fn on_log(line : string) var {
+        if line.starts_with("started") {
+            // the pid changes from run to run
+            val cut : int32 = cast<int32>(line.find(", pid"))
+            self.lines.append("log " + (cut > 0 ? line.substring(0, cut) : line) + (line.contains("a new conversation") ? " / a new conversation" : ""))
+        } else if line.contains("could not resume") {
+            self.lines.append("log could not resume")
+        }
+    }
+
+    override fn on_permission(request : ai.acp.PermissionRequest, step : ai_agent_cli.Step) var -> string {
+        self.lines.append("permission " + request.title() + " for step " + step.n.to_string())
+        if self.stop_at_permission {
+            self.stopping = true
+            return ""
+        }
+        return request.option_of(self.answer)
+    }
+
+    override fn should_stop() var -> bool {
+        return self.stopping
+    }
+}
+
+fn show(label : string, o : ai_agent_cli.TurnOutcome, w : Recorder) {
+    io.println(label + ": " + o.status_text() + " [" + o.answer + "] steps=" + o.steps.len().to_string() + " edited=" + o.edited_files().join(","))
+    for var l in w.lines {
+        io.println("  " + l)
+    }
+}
+
+fn main() -> int32 {
+    val args : array<string> = os.args()
+    if args.len() > 1 and args[1] == "agent" {
+        var server : ai.acp.Server = ai.acp.Server("cli-test-agent", "0.2.0")
+        server.agents(| s : ai.acp.SessionInfo | -> ai.Agent { make_agent(s) })
+        server.serve()
+        return 0
+    }
+    val work : string = "target/acp_work"
+    fs.mkdir_all(work)
+    var opts : ai_agent_cli.Options = ai_agent_cli.Options(os.get_env_or("KOLOQ_TEST_NVM", "kqvm"))
+    opts.dialect = ai_agent_cli.Dialect.ACP
+    opts.acp_args = [fs.real_path(args[0]), "agent"]
+    opts.cwd = work
+    opts.mcp_servers = [ai.acp.McpServer("koloq", "koloq-mcp")]
+    _ = opts.mcp_servers[0].arg("--read-only")
+    io.println("args: " + opts.args("ignored").len().to_string() + " live=" + (opts.live_permissions() ? "yes" : "no") + " skills=" + ai_agent_cli.skills_subdir(opts.dialect))
+    var copy : ai_agent_cli.Options = opts.copy()
+    io.println("copy keeps the servers: " + copy.mcp_servers[0].name + " " + copy.mcp_servers[0].args.join(" "))
+
+    var session : ai_agent_cli.Session = ai_agent_cli.Session(opts)
+    var w1 : Recorder = Recorder("", false)
+    var o1 : ai_agent_cli.TurnOutcome = session.turn("Where are you?", w1)
+    show("first", o1, w1)
+    val id : string = session.session_id()
+    io.println("session: " + id + " running=" + (session.is_running() ? "yes" : "no"))
+
+    var w2 : Recorder = Recorder("allow_once", false)
+    show("allowed", session.turn("Write a.md", w2), w2)
+
+    var w3 : Recorder = Recorder("reject_once", false)
+    show("refused", session.turn("Write b.md", w3), w3)
+
+    var w4 : Recorder = Recorder("allow_once", true)
+    show("stopped", session.turn("Write c.md", w4), w4)
+
+    session.close()
+    io.println("closed: running=" + (session.is_running() ? "yes" : "no"))
+    var w5 : Recorder = Recorder("", false)
+    var o5 : ai_agent_cli.TurnOutcome = session.turn("Hello again", w5)
+    show("restarted", o5, w5)
+    io.println("session after the restart: " + session.session_id())
+    session.close()
+    return 0
+}

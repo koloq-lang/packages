@@ -1,0 +1,21 @@
+dialect: true
+first: done [turn 1] error=[] rules=[] steps=0 id=conv-fake-<pid>
+conversation from the CLI: true
+whoami: | args: --print= --input-format stream-json --output-format stream-json --model flash
+tools: done [tools done] error=[] rules=[] steps=2 id=conv-fake-<pid>
+  1 read_file read [README.md] running
+  1 read_file read [README.md] done
+  2 run_command command [ls -la] running
+  2 run_command command [ls -la] done
+deny: blocked [] error=[] rules=[command(ls -la)] steps=1 id=conv-fake-<pid>
+  1 run_command command [ls -la] running
+  1 run_command command [ls -la] denied
+cancel: blocked [] error=[] rules=[command(git status && ls)] steps=2 id=conv-fake-<pid>
+  1 run_command command [git status && ls] running
+  2 read_file read [/tmp/notes.md] running
+  1 run_command command [git status && ls] done
+  2 read_file read [/tmp/notes.md] done
+fail: failed CLI_ERROR [] error=[authentication failed or timed out] rules=[] steps=0 id=conv-fake-<pid>
+granted: done [Done. / SUBMIT FOR REVIEW: fake work after a permission] error=[] rules=[] steps=0 id=conv-fake-<pid>
+  settings removed after: true
+resumed: true true

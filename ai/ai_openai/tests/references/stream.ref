@@ -1,0 +1,30 @@
+== a whole stream
+  THINKING [Need the weather.]
+  TEXT [Let me ]
+  TEXT [look.]
+  TOOL_CALL_START id=call_1 name=get_weather
+  TOOL_INPUT_DELTA [{"city":] id=call_1
+  TOOL_CALL_START id=call_2 name=get_time
+  TOOL_INPUT_DELTA [{}] id=call_2
+  TOOL_INPUT_DELTA ["Lyon"}] id=call_1
+  STOP
+reply: [Let me look.] blocks=4 usage=25/12 tool_use=true
+thinking: Need the weather.
+call call_1 get_weather {"city":"Lyon"}
+call call_2 get_time {}
+== no [DONE] after the finish_reason
+  TEXT [hi]
+  STOP
+reply: [hi] end_turn=true
+== an error chunk
+  TEXT [par]
+  Overloaded: openai server_error: The server had an error
+== cut before its end
+  TEXT [half]
+  Overloaded: openai: the stream ended before its last chunk
+  kept: [half]
+== a refusal
+  STOP
+  Refusal: the model declined to answer: I can't help with that.
+== close
+  pieces before close: 1

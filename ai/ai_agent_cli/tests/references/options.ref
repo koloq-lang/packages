@@ -1,0 +1,44 @@
+bot: -p | --input-format | stream-json | --output-format | stream-json | --verbose | --resume | sess-1 | --add-dir | /state/conversations/c1 | --model | sonnet | --mcp-config | /state/conversations/c1/mcp.json | --permission-prompt-tool | mcp__hub__approve_tool | --permission-mode | auto | --disallowedTools | WebSearch,WebFetch | Bash(git push --no-verify*) | --append-system-prompt | Do not use the web. | --allowedTools | Bash(make test) | mcp__hub
+live: true, env: MCP_TOOL_TIMEOUT=960000
+own flags: -p | --input-format | stream-json | --output-format | stream-json | --verbose | --add-dir | /state/conversations/c1 | --permission-mode | plan | --append-system-prompt | mine | --mcp-config | /state/conversations/c1/mcp.json | --permission-prompt-tool | mcp__hub__approve_tool | --disallowedTools | WebSearch,WebFetch | Bash(git push --no-verify*) | --allowedTools | Bash(make test) | mcp__hub
+the copy is apart: --model sonnet
+system: -p | --input-format | stream-json | --output-format | stream-json | --verbose | --mcp-config | /state/mcp.json | --strict-mcp-config | --tools |  | --append-system-prompt | You are the hub. | --allowedTools | mcp__hub
+agy: --print= | --input-format | stream-json | --output-format | stream-json | --conversation | conv-9 | --add-dir | /state/conversations/c1 | --model | sonnet live=false
+dialect of claude: CLAUDE, skills in .claude/skills
+dialect of /usr/bin/claude: CLAUDE, skills in .claude/skills
+dialect of agy: ANTIGRAVITY, skills in .agents/skills
+dialect of /home/x/.gemini/bin/gemini: ANTIGRAVITY, skills in .agents/skills
+dialect of antigravity-cli: ANTIGRAVITY, skills in .agents/skills
+dialect of my-claude-wrapper: CLAUDE, skills in .claude/skills
+versions: true false false
+a path is kept: /opt/x/claude
+Bash(ls -la)
+Edit(//src/a.txt)
+Edit(//n.ipynb)
+WebFetch
+[]
+command(ls -la)
+read_file(/a.md)
+write_file(/b.md)
+[]
+Bash(ls -la) -> run `ls -la`
+command(make) -> run `make`
+read_file(/a.md) -> read `/a.md`
+Edit(//src/a.txt) -> write `/src/a.txt`
+write_file(/b.md) -> write `/b.md`
+WebFetch -> use the WebFetch tool
+granted: command(ls),read_file(/a)
+again: []
+only ours, deleted: true
+added: write_file(/c)
+kept: {"theme":"dark","permissions":{"allow":["command(git status)"]}}
+Bash -> command | make test | 
+run_command -> command | make test | 
+Grep -> search | TODO | 
+Edit -> edit | src/a.txt | src/a.txt
+Read -> read | src/a.txt | src/a.txt
+view_file -> read | src/a.txt | src/a.txt
+write_to_file -> edit | src/a.txt | src/a.txt
+LS -> other | src/a.txt | src/a.txt
+WebSearch -> search | TODO | 
+label: 3 201

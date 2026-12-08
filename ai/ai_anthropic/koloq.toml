@@ -1,0 +1,13 @@
+[package]
+name = "ai_anthropic"
+version = "0.1.0"
+edition = 1
+language = "kq"
+description = "The Anthropic provider of the `ai` module: Claude through the Messages API"
+license = "MIT OR Apache-2.0"
+targets = [
+    "kqs",
+]
+
+[resolution]
+allow_global_libs = false

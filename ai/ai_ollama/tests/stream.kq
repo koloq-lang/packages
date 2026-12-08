@@ -1,0 +1,126 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_ollama.OllamaStream over a recorded stream of JSON lines, read in small pieces:
+reasoning, text, a tool call that arrives whole, the last line with its counts; the whole
+reply put together; an error line; a stream cut before its last line; close.
+*/
+
+program stream
+
+import io
+import io.stream
+import ai
+import encoding.json
+import ai_ollama
+
+class PieceReader extends io.stream.ReaderBase {
+    var data : string
+    var pos : int32
+    fn init(d : string) {
+        super.init()
+        self.data = d
+        self.pos = 0
+    }
+    override fn read(max : int32) var -> string {
+        if self.pos >= self.data.len() {
+            return ""
+        }
+        var n : int32 = 7
+        if n > max {
+            n = max
+        }
+        if self.pos + n > self.data.len() {
+            n = self.data.len() - self.pos
+        }
+        val s : string = self.data.substring(self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return s
+    }
+}
+
+fn line(message : string) -> string {
+    return "{{\"model\":\"qwen3\",\"message\":" + message + ",\"done\":false}}\n"
+}
+
+fn last_line() -> string {
+    return "{{\"model\":\"qwen3\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":25,\"eval_count\":12}}\n"
+}
+
+fn kind_name(k : enum ai.EventKind) -> string {
+    match (k) {
+        ai.EventKind.TEXT: return "TEXT"
+        ai.EventKind.THINKING: return "THINKING"
+        ai.EventKind.TOOL_CALL_START: return "TOOL_CALL_START"
+        ai.EventKind.TOOL_INPUT_DELTA: return "TOOL_INPUT_DELTA"
+        ai.EventKind.STOP: return "STOP"
+    }
+    return "?"
+}
+
+fn full() -> string {
+    var s : string = ""
+    s = s + line("{{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"Need \"}}")
+    s = s + line("{{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"the weather.\"}}")
+    s = s + line("{{\"role\":\"assistant\",\"content\":\"Let me \"}}")
+    s = s + line("{{\"role\":\"assistant\",\"content\":\"look.\"}}")
+    s = s + line("{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"Lyon\"}}}}}}]}}")
+    s = s + last_line()
+    return s
+}
+
+fn show(var s : ai.Stream) {
+    for var e in s.events() {
+        var out : string = kind_name(e.kind)
+        if e.text.len() > 0 {
+            out = out + " [" + e.text + "]"
+        }
+        if e.tool_id.len() > 0 {
+            out = out + " id=" + e.tool_id
+        }
+        if e.tool_name.len() > 0 {
+            out = out + " name=" + e.tool_name
+        }
+        io.println("  " + out)
+    }
+}
+
+fn main() -> int32 {
+    io.println("== a whole stream")
+    var s : ai.Stream = ai_ollama.OllamaStream(PieceReader(full()))
+    show(s)
+    val r : ai.Reply = s.reply()
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    io.println("thinking: " + r.message().blocks()[0].text())
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+
+    io.println("== an error line")
+    var er : ai.Stream = ai_ollama.OllamaStream(PieceReader(line("{{\"role\":\"assistant\",\"content\":\"par\"}}") + "{{\"error\":\"an error was encountered while running the model\"}}\n"))
+    try {
+        show(er)
+    } catch (e : ai.LlmException) {
+        io.println("  Llm: " + e.message)
+    }
+
+    io.println("== cut before its last line")
+    var cut : ai.Stream = ai_ollama.OllamaStream(PieceReader(line("{{\"role\":\"assistant\",\"content\":\"half\"}}")))
+    try {
+        show(cut)
+    } catch (e : ai.OverloadedException) {
+        io.println("  Overloaded: " + e.message)
+    }
+    io.println("  kept: [" + cut.reply().text() + "]")
+
+    io.println("== close")
+    var cl : ai.Stream = ai_ollama.OllamaStream(PieceReader(full()))
+    var n : int32 = 0
+    for var t in cl.text() {
+        n = n + 1
+        cl.close()
+    }
+    io.println("  pieces before close: " + n.to_string())
+    return 0
+}

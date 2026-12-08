@@ -1,0 +1,16 @@
+THINKING [Need the weather.]  
+TEXT [Let me ]  
+TEXT [check, café.]  
+TOOL_CALL_START [] toolu_1 get_weather
+TOOL_INPUT_DELTA [{"city": "Ly] toolu_1 
+TOOL_INPUT_DELTA [on"}] toolu_1 
+STOP []  
+reply: [Let me check, café.] blocks=3 usage=25/61 tool_use=true
+thinking: {"type":"thinking","thinking":"Need the weather.","signature":"EqQBCD"}
+call toolu_1 get_weather {"city":"Lyon"}
+text: Let me |check, café. -> Let me check, café.
+before the error: Hel
+error event: anthropic overloaded_error: Overloaded
+cut: anthropic: the stream ended before message_stop
+refusal: the model declined to answer (bio)
+closed early: 1 piece(s), reply [Let me ]

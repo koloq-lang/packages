@@ -1,0 +1,22 @@
+{"model":"gpt-test","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Lyon and Paris?"},{"role":"assistant","content":"Checking.","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lyon\"}"}},{"id":"call_2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","content":"18 C","tool_call_id":"call_1"},{"role":"tool","content":"error: no such city","tool_call_id":"call_2"}],"max_completion_tokens":4096,"tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}
+{"model":"local","messages":[{"role":"user","content":"Hi."}],"max_tokens":256,"temperature":0.5,"reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+{"model":"local","messages":[{"role":"user","content":"Hi."}],"max_tokens":256,"temperature":0.5,"stream":true}
+{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"title":{"type":"string"},"tags":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}},"required":["title","tags"],"additionalProperties":false},"strict":true}}
+strict with an optional field: false
+reply: [Let me look.] blocks=4 usage=42/17 tool_use=true
+thinking: Need the weather.
+call call_7 get_weather {"city":"Paris"}
+call call_8 get_weather null
+raw model: gpt-test
+no content: [] max_tokens=true usage=0
+refusal: true the model declined to answer: I can't help with that.
+the model declined to answer (content_filter)
+not a completion: openai: the response is not a completion
+stop=known length=known tool_calls=known function_call=known content_filter=known other=OTHER
+RateLimit(1500 ms) openai 429 rate_limit_exceeded: Rate limit reached
+Llm openai 429 insufficient_quota: You exceeded your current quota
+Overloaded openai 503: not json
+Auth openai 401 invalid_api_key: Incorrect API key provided
+ContextLength openai 400 context_length_exceeded: This model's maximum context length is 128000 tokens
+Llm openai 400: model 'nope' not found
+Llm openai 404: no such route

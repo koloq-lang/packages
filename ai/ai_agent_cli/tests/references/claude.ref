@@ -1,0 +1,41 @@
+dialect claude: true, running before: false
+first: done [turn 1] error=[] rules=[] steps=0 id=sess-fake
+second: done [turn 2] error=[] rules=[] steps=0 id=sess-fake
+same process: true, args: -p --input-format stream-json --output-format stream-json --verbose
+stderr seen: true
+tools: done [tools done] error=[] rules=[] steps=3 id=sess-fake
+  1 Read read [README.md] running
+  1 Read read [README.md] done
+  2 Edit edit [src/a.txt] running
+  2 Edit edit [src/a.txt] done
+  3 Bash command [make test] running
+  3 Bash command [make test] failed
+  edited: src/a.txt
+  json: true
+deny: blocked [] error=[] rules=[Edit(//tmp/out.txt), Bash(echo hi > /tmp/out.txt)] steps=1 id=sess-fake
+  1 Bash command [echo hi > /tmp/out.txt] running
+  1 Bash command [echo hi > /tmp/out.txt] denied
+  ask: write `/tmp/out.txt`
+  ask: run `echo hi > /tmp/out.txt`
+limit: done [limited] error=[] rules=[] steps=0 id=sess-fake
+  rate limit: {"status":"allowed_warning","resetsAt":1796655600,"rateLimitType":"seven_day","utilization":0.94,"unifiedWindows":{"seven_day":{"utilization":0.94,"resetsAt":1796655600,"status":"allowed_warning"}}}, before: null
+error: failed CLI_ERROR [API Error: overloaded] error=[API Error: overloaded] rules=[] steps=0 id=sess-fake
+granted: done [turn 1] error=[] rules=[] steps=0 id=sess-fake
+  args: -p --input-format stream-json --output-format stream-json --verbose --resume sess-fake --allowedTools Edit(//tmp/out.txt) Bash(echo hi > /tmp/out.txt)
+  then without them: -p --input-format stream-json --output-format stream-json --verbose --resume sess-fake
+exit: failed EXITED [] error=[the CLI's process ended during the turn] rules=[] steps=0 id=sess-fake
+  running: false
+restarted: done [turn 1] error=[] rules=[] steps=0 id=sess-fake
+silent: failed TIMED_OUT [] error=[the turn was silent for 1 s] rules=[] steps=0 id=sess-fake
+stopped: stopped [] error=[] rules=[] steps=1 id=sess-fake
+  1 Bash command [sleep 3] running
+  1 Bash command [sleep 3] stopped (in true)
+live: blocked [] error=[] rules=[Edit(//tmp/out.txt)] steps=1 id=sess-fake
+  args: -p --input-format stream-json --output-format stream-json --verbose --resume sess-fake --permission-prompt-tool mcp__hub__approve_tool
+forgotten: -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool mcp__hub__approve_tool
+model: true
+toolbox: an assistant CLI runs its own tools: give it MCP servers (Options.mcp_configs)
+failed turn: <fixtures>/fake-claude: API Error: overloaded
+closed: true
+missing: failed START_FAILED [] error=[cannot start <fixtures>/no-such-cli (cannot start '<fixtures>/no-such-cli': no such file or directory (ENOENT))] rules=[] steps=0 id=
+logged starts: true

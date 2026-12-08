@@ -1,0 +1,10 @@
+ok: authorization=[Bearer test-key] x-gateway=[koloq] max_tokens=4096 system=Be brief. usage=5/3
+no key: authorization=[] x-gateway=[] max_completion_tokens=4096 system=Be brief.
+tools: the sum is 5 (tool call_1), messages 4
+stream: streamed |usage=true -> streamed usage=true usage=4/2
+retry: after 2 requests
+quota: openai 429 insufficient_quota: You exceeded your current quota
+auth: openai 401 invalid_api_key: Incorrect API key provided
+busy: openai 503 server_error: overloaded
+busy stream: openai 503 server_error: overloaded
+unreachable: openai: cannot reach http://127.0.0.1:9/v1/chat/completions

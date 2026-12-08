@@ -1,0 +1,96 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+The wire format of ai_ollama, without a network: the request body (system, messages of
+every block kind -- a tool call's arguments as an object, each tool result as a `tool`
+message named by its tool, a reasoning block left out --, tools, a structured answer,
+num_predict and temperature, think, keep_alive, stream), the reply (reasoning, text, tool
+calls given ids, arguments as a string, usage, stop reasons), and the error of each case.
+*/
+
+program wire
+
+import io
+import ai
+import ai.schema
+import encoding.json
+import ai_ollama
+
+fn show(e : ai.LlmException) -> string {
+    try {
+        throw e
+    } catch (x : ai.OverloadedException) {
+        return "Overloaded " + x.message
+    } catch (x : ai.AuthException) {
+        return "Auth " + x.message
+    } catch (x : ai.ContextLengthException) {
+        return "ContextLength " + x.message
+    } catch (x : ai.LlmException) {
+        return "Llm " + x.message
+    }
+    return "?"
+}
+
+fn main() -> int32 {
+    var chat : ai.Chat = ai.Chat(system="Be brief.")
+    chat.user("Weather in Lyon, and the time?")
+    var lyon : encoding.json.JsonValue = encoding.json.json_object()
+    lyon.set("city", encoding.json.json_string("Lyon"))
+    chat.add(ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_thinking("not sent"),
+        ai.Block.of_text("Checking."),
+        ai.Block.of_call(ai.ToolCall("call_0", "get_weather", lyon)),
+        ai.Block.of_call(ai.ToolCall("call_1", "get_time", encoding.json.json_object()))]))
+    var ok : ai.ToolResult = ai.ToolResult.text("18 C")
+    ok.set_call_id("call_0")
+    var bad : ai.ToolResult = ai.ToolResult.error("no clock")
+    bad.set_call_id("call_1")
+    chat.tool_results([ok, bad])
+
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(ai.ToolBase("get_weather", "Current weather of a city.", ai.schema.object().field("city", ai.schema.text())))
+    io.println(encoding.json.stringify(ai_ollama.request_body("qwen3", chat, tools, [], ai.settings(), false, "", "")))
+
+    // Settings, think, keep_alive, streaming; a structured answer.
+    var warm : struct ai.Settings = { max_tokens: 256, temperature: 0.2 }
+    var plain : ai.Chat = ai.Chat()
+    plain.user("Hi.")
+    io.println(encoding.json.stringify(ai_ollama.request_body("qwen3", plain, ai.Toolbox(), [], warm, true, "false", "10m")))
+    var shape : ai.schema.Schema = ai.schema.object().field("title", ai.schema.text())
+    io.println(encoding.json.stringify(ai_ollama.request_body("qwen3", plain, ai.Toolbox(), [shape], { max_tokens: 0, temperature: -1.0 }, false, "true", "")))
+
+    // A reply: reasoning, text, two tool calls (one's arguments as a string).
+    val doc : encoding.json.JsonValue = encoding.json.parse("{{\"model\":\"qwen3\",\"created_at\":\"2026-11-12T10:00:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"Let me look.\",\"thinking\":\"Need the weather.\",\"tool_calls\":[{{\"function\":{{\"name\":\"get_weather\",\"arguments\":{{\"city\":\"Paris\"}}}}}},{{\"function\":{{\"name\":\"get_time\",\"arguments\":\"{{\\\"zone\\\":\\\"UTC\\\"}}\"}}}}]}},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":42,\"eval_count\":17}}")
+    val r : ai.Reply = ai_ollama.parse_reply(doc)
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    io.println("thinking: " + r.message().blocks()[0].text())
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+    val long : ai.Reply = ai_ollama.parse_reply(encoding.json.parse("{{\"message\":{{\"role\":\"assistant\",\"content\":\"cut\"}},\"done\":true,\"done_reason\":\"length\"}}"))
+    io.println("length: max_tokens={long.stop_reason() == ai.StopReason.MAX_TOKENS}")
+    for var bad_doc in ["{{\"error\":\"model 'nope' not found\"}}", "{{\"status\":\"ok\"}}"] {
+        try {
+            _ = ai_ollama.parse_reply(encoding.json.parse(bad_doc))
+        } catch (e : ai.LlmException) {
+            io.println("not a reply: " + e.message)
+        }
+    }
+
+    val names : array<string> = ["stop", "length", "load"]
+    var marks : array<string> = []
+    for var n in names {
+        var s : enum ai.StopReason = ai_ollama.stop_reason(n)
+        marks.append(n + "=" + (s == ai.StopReason.OTHER ? "OTHER" : "known"))
+    }
+    io.println(marks.join(" "))
+
+    // Errors.
+    io.println(show(ai_ollama.error_for(404, "{{\"error\":\"model \\\"nope\\\" not found, try pulling it first\"}}", "nope")))
+    io.println(show(ai_ollama.error_for(500, "{{\"error\":\"llama runner process has terminated\"}}", "qwen3")))
+    io.println(show(ai_ollama.error_for(400, "{{\"error\":\"input exceeds the context length\"}}", "qwen3")))
+    io.println(show(ai_ollama.error_for(401, "{{\"error\":\"unauthorized\"}}", "qwen3")))
+    io.println(show(ai_ollama.error_for(400, "not json", "qwen3")))
+    return 0
+}

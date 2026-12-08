@@ -1,0 +1,8 @@
+ok: version=2026-10-21 key=test-key beta=[server-side-fallback-2026-07-01] max_tokens=4096 system=Be brief. usage=5/3
+tools: the sum is 5 (toolu_1), messages 4
+stream: streamed |stream=true -> streamed stream=true usage=4/2
+retry: after 2 requests
+auth: anthropic 401 authentication_error: invalid x-api-key
+busy: anthropic 529 overloaded_error: Overloaded
+busy stream: anthropic 529 overloaded_error: Overloaded
+unreachable: anthropic: cannot reach http://127.0.0.1:9/v1/messages

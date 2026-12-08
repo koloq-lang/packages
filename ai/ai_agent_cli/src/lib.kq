@@ -1,0 +1,1977 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/#
+Drives the command-line programs of AI assistants — Claude Code (`claude`) and Google
+Antigravity (`agy`, which replaces the Gemini CLI) — as long-lived **stream-json** sessions. The assistant runs with the
+person's own account (no API key) and its own tools; this module starts it, sends it turns,
+follows its tool calls, stops it, and reads its answer.
+Import: `import ai_agent_cli` (a package of Koloq packages, `ai/ai_agent_cli`).
+
+- `Options` is how a session is launched: the binary, its working directory and
+  environment, and every flag (`Options.args` gives the exact command line).
+- `Session` is one CLI process, kept across turns and resumed by its session id:
+  `turn(prompt, watcher)` runs one turn and gives a `TurnOutcome` (done, failed, stopped, or
+  blocked by a permission), with the tool calls as `Step`s and the permission rules that were
+  refused.
+- `Watcher` is called during a turn: each step, each event, the CLI's standard error, the log
+  lines; `should_stop` is asked about every 200 ms, so that a turn can be stopped from outside.
+- `CliModel` puts a session behind `ai.Model`, for code written against the `ai` interface.
+
+Three dialects: `CLAUDE` (Claude Code's events `system`, `assistant`, `user`, `result`),
+`ANTIGRAVITY` (`{"event": ...}` lines, `step_update`, `result`), the format of `agy`, and
+`ACP`, the Agent Client Protocol (`agy acp`, and any agent that speaks it), through the
+standard library's `ai.acp.Client`: the MCP servers of a session are given at its start
+(`Options.mcp_servers`), a permission is asked during the turn (`Watcher.on_permission`),
+and a stopped turn is cancelled (`session/cancel`) rather than killed.
+POSIX only (HOME, the `:` of PATH, SIGTERM).
+@since 0.1
+#/
+module ai_agent_cli
+
+import root
+import stdext
+import io
+import io.file
+import io.stream
+import io.lines
+import os
+import fs
+import time
+import os.signal
+import process
+import text
+import encoding.json
+import ai
+import ai.schema
+import ai.acp
+import encoding.jsonrpc
+
+/# How long a turn may stay silent (no output) before it is killed: 20 minutes. #/
+export const DEFAULT_IDLE_TIMEOUT_MS : int64 = 1200000
+
+/# How long a step's label may be, in characters. #/
+export const STEP_LABEL_MAX : int32 = 200
+
+/#
+The event format of a CLI.
+@since 0.1
+#/
+export enum Dialect {
+    /# Claude Code. #/
+    CLAUDE,
+    /# Antigravity (`agy`, which replaces the Gemini CLI; the name `gemini` too): `{"event": ...}` lines. #/
+    ANTIGRAVITY,
+    /# The Agent Client Protocol (`agy acp`): chosen explicitly, never from the command's name. #/
+    ACP
+}
+
+/#
+The dialect of a command: `ANTIGRAVITY` when its file name contains `agy`, `antigravity`
+or `gemini`, else `CLAUDE`.
+@param command  A command name or path.
+@returns        The dialect.
+@since 0.1
+#/
+export fn dialect_of(command : string) -> enum Dialect {
+    var base : string = command
+    val slash : int32 = __last_slash(base)
+    if slash >= 0 {
+        base = base.substring(slash + 1, base.len())
+    }
+    val low : string = base.lower()
+    if low.contains("agy") or low.contains("antigravity") or low.contains("gemini") {
+        return Dialect.ANTIGRAVITY
+    }
+    return Dialect.CLAUDE
+}
+
+/#
+The folder, under a folder given with `--add-dir`, where a dialect reads its skills.
+@param d  The dialect.
+@returns  `.claude/skills` or `.agents/skills`.
+@since 0.1
+#/
+export fn skills_subdir(d : enum Dialect) -> string {
+    if d == Dialect.ANTIGRAVITY or d == Dialect.ACP {
+        return ".agents/skills"
+    }
+    return ".claude/skills"
+}
+
+/#
+An error of this module: a CLI that cannot be started or written to.
+@since 0.1
+#/
+export class AgentCliException extends Exception {
+    /# @param message What happened. #/
+    fn init(message : string) {
+        super.init()
+        self.message = message
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finding the binary.
+// ---------------------------------------------------------------------------
+
+/#
+Finds the program of a command. A name with a `/` is taken as it is. Otherwise, with HOME
+set: `claude` is looked for as `find_claude_binary` does; `gemini` and `agy` as
+`~/.gemini/bin/gemini`, then `~/.gemini/bin/agy`; another name as `~/.gemini/bin/<name>`.
+When nothing is found the name is given back, to be found on PATH.
+@param name  The command.
+@returns     The program to start.
+@since 0.1
+#/
+export fn find_binary(name : string) -> string {
+    if name.contains("/") {
+        return name
+    }
+    val home : string = os.get_env_or("HOME", "")
+    if home.len() == 0 {
+        return name
+    }
+    if name == "claude" {
+        return find_claude_binary(home)
+    }
+    val dir : string = home + "/.gemini/bin/"
+    if name == "gemini" or name == "agy" {
+        if fs.exists(dir + "gemini") {
+            return dir + "gemini"
+        }
+        if fs.exists(dir + "agy") {
+            return dir + "agy"
+        }
+        return name
+    }
+    if fs.exists(dir + name) {
+        return dir + name
+    }
+    return name
+}
+
+/#
+Finds Claude Code, which is often not on PATH: `~/.local/bin/claude`,
+`~/.claude/local/claude`, `/opt/homebrew/bin/claude`, `/usr/local/bin/claude`, then the
+native binary of the newest VS Code extension
+(`~/.vscode/extensions/anthropic.claude-code-<version>/resources/native-binary/claude`).
+@param home  The home folder.
+@returns     The path, or `claude` when none is found.
+@since 0.1
+#/
+export fn find_claude_binary(home : string) -> string {
+    val fixed : array<string> = [home + "/.local/bin/claude", home + "/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+    for var p in fixed {
+        if fs.exists(p) {
+            return p
+        }
+    }
+    val ext_dir : string = home + "/.vscode/extensions"
+    var best : string = ""
+    var best_version : string = ""
+    if fs.is_dir(ext_dir) {
+        val prefix : string = "anthropic.claude-code-"
+        for var e in fs.list_dir(ext_dir) {
+            if e.starts_with(prefix) {
+                val bin : string = ext_dir + "/" + e + "/resources/native-binary/claude"
+                val v : string = e.substring(prefix.len(), e.len())
+                if fs.exists(bin) and (best.len() == 0 or version_greater(v, best_version)) {
+                    best = bin
+                    best_version = v
+                }
+            }
+        }
+    }
+    if best.len() > 0 {
+        return best
+    }
+    return "claude"
+}
+
+/#
+Compares two dotted versions number by number, ignoring what follows a `-`
+(`2.1.314-linux-x64`).
+@param a  A version.
+@param b  Another.
+@returns  `true` when `a` is newer than `b`.
+@since 0.1
+#/
+export fn version_greater(a : string, b : string) -> bool {
+    val pa : array<string> = __version_part(a).split(".")
+    val pb : array<string> = __version_part(b).split(".")
+    var i : int32 = 0
+    while i < pa.len() or i < pb.len() {
+        var x : int64 = 0
+        var y : int64 = 0
+        if i < pa.len() {
+            x = __leading_int(pa[i])
+        }
+        if i < pb.len() {
+            y = __leading_int(pb[i])
+        }
+        if x != y {
+            return x > y
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn __last_slash(s : string) -> int32 {
+    var at : int32 = -1
+    var i : int32 = 0
+    for var c in s.chars() {
+        if c == '/' {
+            at = i
+        }
+        i = i + 1
+    }
+    return at
+}
+
+fn __version_part(v : string) -> string {
+    val dash : int32 = cast<int32>(v.find("-"))
+    if dash >= 0 {
+        return v.substring(0, dash)
+    }
+    return v
+}
+
+fn __leading_int(s : string) -> int64 {
+    var n : int64 = 0
+    for var c in s.chars() {
+        if not c.is_digit() {
+            break
+        }
+        n = n * 10 + cast<int64>(cast<int32>(c) - 48)
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Launch options.
+// ---------------------------------------------------------------------------
+
+/#
+How a session is launched. Every setting is fixed when the process starts; to change one
+between turns, `Session.restart` with new options (the conversation is kept).
+The Claude-only options are left out of a Antigravity command line.
+@since 0.1
+#/
+export class Options {
+    /# The command (`claude`, `gemini`, `agy`, or a path); found with `find_binary`. #/
+    var command : string
+    /# The event format; set from the command by `init`. #/
+    var dialect : enum Dialect
+    /# The working directory; `""` or `"."` for this process's. #/
+    var cwd : string
+    /# Variables added to the CLI's environment (names and values, in order). #/
+    var env_names : array<string>
+    var env_values : array<string>
+    /# Raw arguments (a profile's `--model sonnet`…), placed after `--add-dir`. #/
+    var extra_args : array<string>
+    /# Folders given with `--add-dir` (skills are read from their `skills_subdir`). #/
+    var add_dirs : array<string>
+    /# Claude: MCP configuration files (`--mcp-config`), and `--strict-mcp-config`. #/
+    var mcp_configs : array<string>
+    var strict_mcp : bool
+    /# Claude: the MCP tool that answers permission prompts during a turn (`--permission-prompt-tool`). #/
+    var permission_prompt_tool : string
+    /# Claude: `--permission-mode` (left out when `extra_args` has one). #/
+    var permission_mode : string
+    /# Claude: `--tools <value>` when `set_tools` was called (`""` for no tool). #/
+    var tools_given : bool
+    var tools_value : string
+    /# Claude: `--disallowedTools` items. #/
+    var disallowed : array<string>
+    /# Claude: `--append-system-prompt` (left out when `extra_args` has one). #/
+    var append_system_prompt : string
+    /# Claude: `--allowedTools` items, always last on the command line. #/
+    var allowed : array<string>
+    /# Antigravity: the settings file whose `permissions.allow` gets the rules of a granted turn. #/
+    var antigravity_settings : string
+    /# ACP: the MCP servers of every session (`session/new`). #/
+    var mcp_servers : array<ai.acp.McpServer>
+    /# ACP: the arguments that start the agent's ACP mode (`acp` for `agy`). #/
+    var acp_args : array<string>
+
+    /# @param command The command (`claude` by default). #/
+    fn init(command : string = "claude") {
+        self.command = command
+        self.dialect = dialect_of(command)
+        self.cwd = ""
+        self.env_names = []
+        self.env_values = []
+        self.extra_args = []
+        self.add_dirs = []
+        self.mcp_configs = []
+        self.strict_mcp = false
+        self.permission_prompt_tool = ""
+        self.permission_mode = ""
+        self.tools_given = false
+        self.tools_value = ""
+        self.disallowed = []
+        self.append_system_prompt = ""
+        self.allowed = []
+        self.antigravity_settings = os.get_env_or("HOME", "") + "/.gemini/antigravity-cli/settings.json"
+        self.mcp_servers = []
+        self.acp_args = ["acp"]
+    }
+
+    /# @param name A variable. @param value Its value, for the CLI. #/
+    fn set_env(name : string, value : string) var {
+        var i : int32 = 0
+        while i < self.env_names.len() {
+            if self.env_names[i] == name {
+                self.env_values[i] = value
+                return
+            }
+            i = i + 1
+        }
+        self.env_names.append(name)
+        self.env_values.append(value)
+    }
+
+    /# @param value Claude's `--tools` (a comma-separated list, or `""` for none). #/
+    fn set_tools(value : string) var {
+        self.tools_given = true
+        self.tools_value = value
+    }
+
+    /# @returns A copy, to change without touching this one. #/
+    fn copy() -> Options {
+        var o : Options = Options(self.command)
+        o.dialect = self.dialect
+        o.cwd = self.cwd
+        o.env_names = __copy(self.env_names)
+        o.env_values = __copy(self.env_values)
+        o.extra_args = __copy(self.extra_args)
+        o.add_dirs = __copy(self.add_dirs)
+        o.mcp_configs = __copy(self.mcp_configs)
+        o.strict_mcp = self.strict_mcp
+        o.permission_prompt_tool = self.permission_prompt_tool
+        o.permission_mode = self.permission_mode
+        o.tools_given = self.tools_given
+        o.tools_value = self.tools_value
+        o.disallowed = __copy(self.disallowed)
+        o.append_system_prompt = self.append_system_prompt
+        o.allowed = __copy(self.allowed)
+        o.antigravity_settings = self.antigravity_settings
+        o.mcp_servers = []
+        for var m in self.mcp_servers {
+            var c : ai.acp.McpServer = ai.acp.McpServer(m.name, m.command)
+            c.args = __copy(m.args)
+            c.env_names = __copy(m.env_names)
+            c.env_values = __copy(m.env_values)
+            o.mcp_servers.append(c)
+        }
+        o.acp_args = __copy(self.acp_args)
+        return o
+    }
+
+    /# @returns `true` for ACP, and Claude with a permission prompt tool: permissions are asked during the turn. #/
+    fn live_permissions() -> bool {
+        return self.dialect == Dialect.ACP or (self.dialect == Dialect.CLAUDE and self.permission_prompt_tool.len() > 0)
+    }
+
+    /#
+    The command line after the program, in this order — Claude: `-p`,
+    `--input-format stream-json --output-format stream-json`, `--verbose`,
+    `--resume <id>`, `--add-dir`…, `extra_args`, `--mcp-config`…, `--strict-mcp-config`,
+    `--permission-prompt-tool`, `--permission-mode`, `--tools`, `--disallowedTools`…,
+    `--append-system-prompt`, `--allowedTools`… (last: it takes every argument after it).
+    Antigravity: `--print=`, the two formats, `--conversation <id>`, `--add-dir`…, `extra_args`.
+    @param session_id  The conversation to resume, or `""`.
+    @returns           The arguments.
+    #/
+    fn args(session_id : string) -> array<string> {
+        var out : array<string> = []
+        if self.dialect == Dialect.ACP {
+            // ACP: the session is resumed by session/load, not by an argument
+            out.extend(self.acp_args)
+            for var d in self.add_dirs {
+                out.extend(["--add-dir", d])
+            }
+            out.extend(self.extra_args)
+            return out
+        }
+        if self.dialect == Dialect.ANTIGRAVITY {
+            out.append("--print=")
+        } else {
+            out.append("-p")
+        }
+        out.extend(["--input-format", "stream-json", "--output-format", "stream-json"])
+        if self.dialect == Dialect.CLAUDE {
+            out.append("--verbose")
+        }
+        if session_id.len() > 0 {
+            if self.dialect == Dialect.ANTIGRAVITY {
+                out.extend(["--conversation", session_id])
+            } else {
+                out.extend(["--resume", session_id])
+            }
+        }
+        for var d in self.add_dirs {
+            out.extend(["--add-dir", d])
+        }
+        out.extend(self.extra_args)
+        if self.dialect == Dialect.ANTIGRAVITY {
+            return out
+        }
+        for var m in self.mcp_configs {
+            out.extend(["--mcp-config", m])
+        }
+        if self.strict_mcp {
+            out.append("--strict-mcp-config")
+        }
+        if self.permission_prompt_tool.len() > 0 {
+            out.extend(["--permission-prompt-tool", self.permission_prompt_tool])
+        }
+        if self.permission_mode.len() > 0 and not self.extra_args.contains("--permission-mode") {
+            out.extend(["--permission-mode", self.permission_mode])
+        }
+        if self.tools_given {
+            out.extend(["--tools", self.tools_value])
+        }
+        if self.disallowed.len() > 0 {
+            out.append("--disallowedTools")
+            out.extend(self.disallowed)
+        }
+        if self.append_system_prompt.len() > 0 and not self.extra_args.contains("--append-system-prompt") {
+            out.extend(["--append-system-prompt", self.append_system_prompt])
+        }
+        if self.allowed.len() > 0 {
+            out.append("--allowedTools")
+            out.extend(self.allowed)
+        }
+        return out
+    }
+}
+
+fn __copy(a : array<string>) -> array<string> {
+    var out : array<string> = []
+    for var s in a {
+        out.append(s)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Steps: the tool calls of a turn.
+// ---------------------------------------------------------------------------
+
+/# Where a tool call is. @since 0.1 #/
+export enum StepStatus {
+    RUNNING,
+    DONE,
+    FAILED,
+    DENIED,
+    STOPPED
+}
+
+/# @param s A status. @returns Its name: `running`, `done`, `failed`, `denied`, `stopped`. @since 0.1 #/
+export fn status_name(s : enum StepStatus) -> string {
+    match (s) {
+        StepStatus.RUNNING: return "running"
+        StepStatus.DONE: return "done"
+        StepStatus.FAILED: return "failed"
+        StepStatus.DENIED: return "denied"
+        StepStatus.STOPPED: return "stopped"
+    }
+    return "running"
+}
+
+/#
+One tool call of the assistant during a turn, without its content or output: its tool, a
+kind (`command`, `search`, `edit`, `read`, `other`), a one-line label, the file it is about
+(relative to the session's folder when under it), its status and times.
+@since 0.1
+#/
+export class Step {
+    /# Its number in the turn, from 1. #/
+    val n : int32
+    /# The CLI's id of the call (Claude), `""` for Antigravity. #/
+    val call_id : string
+    val tool : string
+    val input : encoding.json.JsonValue
+    val kind : string
+    val label : string
+    val file : string
+    var status : enum StepStatus
+    /# Epoch milliseconds; `ended_ms` is 0 while it runs. #/
+    val started_ms : int64
+    var ended_ms : int64
+
+    /#
+    @param n        Its number.
+    @param call_id  The CLI's id, or `""`.
+    @param tool     The tool.
+    @param input    Its input.
+    @param cwd      The session's folder (its real path), for relative file names.
+    #/
+    fn init(n : int32, call_id : string, tool : string, input : encoding.json.JsonValue, cwd : string) {
+        self.n = n
+        self.call_id = call_id
+        self.tool = tool
+        self.input = input
+        val d : array<string> = classify(tool, input, cwd)
+        self.kind = d[0]
+        self.label = d[1]
+        self.file = d[2]
+        self.status = StepStatus.RUNNING
+        self.started_ms = __now_ms()
+        self.ended_ms = 0
+    }
+
+    fn __end(s : enum StepStatus) var {
+        self.status = s
+        self.ended_ms = __now_ms()
+    }
+
+    /# @returns `{n, tool, kind, label, file, status, started_at, ended_at}`. #/
+    fn to_json() -> encoding.json.JsonValue {
+        var o : encoding.json.JsonValue = encoding.json.json_object()
+        o.set("n", encoding.json.json_int(cast<int64>(self.n)))
+        o.set("tool", encoding.json.json_string(self.tool))
+        o.set("kind", encoding.json.json_string(self.kind))
+        o.set("label", encoding.json.json_string(self.label))
+        o.set("file", encoding.json.json_string(self.file))
+        o.set("status", encoding.json.json_string(status_name(self.status)))
+        o.set("started_at", encoding.json.json_int(self.started_ms))
+        o.set("ended_at", encoding.json.json_int(self.ended_ms))
+        return o
+    }
+}
+
+fn __now_ms() -> int64 {
+    return time.now().epoch_nanos / 1000000
+}
+
+/#
+Classifies a tool call from its tool name and input.
+@param tool   The tool name, as the CLI gives it.
+@param input  Its input.
+@param cwd    A folder (real path) the file name is made relative to, or `""`.
+@returns      Kind, label (one line, at most `STEP_LABEL_MAX` characters), file (`""` if none).
+@since 0.1
+#/
+export fn classify(tool : string, input : encoding.json.JsonValue, cwd : string) -> array<string> {
+    var file : string = ""
+    for var name in ["file_path", "notebook_path", "path", "Path", "AbsolutePath", "TargetFile"] {
+        if file.len() == 0 {
+            file = __str(input, name)
+        }
+    }
+    val low : string = tool.lower()
+    var command : string = __str(input, "command")
+    if command.len() == 0 {
+        command = __str(input, "CommandLine")
+    }
+    if low == "bash" or low.contains("command") {
+        return ["command", cut_label(command), ""]
+    }
+    if low == "grep" or low == "glob" or low.contains("search") {
+        var pattern : string = __str(input, "pattern")
+        if pattern.len() == 0 {
+            pattern = __str(input, "Query")
+        }
+        return ["search", cut_label(pattern), ""]
+    }
+    if file.len() > 0 {
+        var rel : string = file
+        if cwd.len() > 0 and file.starts_with(cwd + "/") {
+            rel = file.substring(cwd.len() + 1, file.len())
+        }
+        if low.contains("edit") or low.contains("write") or low.contains("replace") {
+            return ["edit", cut_label(rel), rel]
+        }
+        if low.contains("read") or low.contains("view") {
+            return ["read", cut_label(rel), rel]
+        }
+        return ["other", cut_label(rel), rel]
+    }
+    return ["other", cut_label(tool), ""]
+}
+
+/#
+A one-line label: line ends become spaces, the text is trimmed and cut to
+`STEP_LABEL_MAX` characters, with `…` when cut.
+@param s  The text.
+@returns  The label.
+@since 0.1
+#/
+export fn cut_label(s : string) -> string {
+    val one : string = s.replace("\n", " ").trim()
+    if one.len() > STEP_LABEL_MAX {
+        return one.substring(0, STEP_LABEL_MAX) + "…"
+    }
+    return one
+}
+
+// ---------------------------------------------------------------------------
+// Permission rules.
+// ---------------------------------------------------------------------------
+
+/#
+The Claude Code rule (`--allowedTools` syntax) that would allow a denied call: `Bash(<command>)`,
+`Edit(//<absolute path>)` for a file, else the tool's name.
+@param tool   The tool.
+@param input  Its input.
+@returns      The rule, `""` without a tool name, or a Bash call without a command.
+@since 0.1
+#/
+export fn claude_rule_for(tool : string, input : encoding.json.JsonValue) -> string {
+    if tool.len() == 0 {
+        return ""
+    }
+    if tool == "Bash" {
+        val c : string = __str(input, "command")
+        if c.len() > 0 {
+            return "Bash(" + c + ")"
+        }
+        return ""
+    }
+    var path : string = __str(input, "file_path")
+    if path.len() == 0 {
+        path = __str(input, "notebook_path")
+    }
+    if path.starts_with("/") {
+        return "Edit(/" + path + ")"
+    }
+    return tool
+}
+
+/#
+The Antigravity rule (settings `permissions.allow` syntax) that would allow a denied call:
+`command(<command line>)` for `run_command`; `read_file(<path>)` for a tool whose name
+says read, view or list; else `write_file(<path>)`. The path is `Path`, `TargetFile` or
+`AbsolutePath`.
+@param tool    The tool.
+@param params  Its parameters.
+@returns       The rule, or `""` without a precise target.
+@since 0.1
+#/
+export fn antigravity_rule_for(tool : string, params : encoding.json.JsonValue) -> string {
+    if tool == "run_command" {
+        val c : string = __str(params, "CommandLine")
+        if c.len() > 0 {
+            return "command(" + c + ")"
+        }
+        return ""
+    }
+    var target : string = __str(params, "Path")
+    if target.len() == 0 {
+        target = __str(params, "TargetFile")
+    }
+    if target.len() == 0 {
+        target = __str(params, "AbsolutePath")
+    }
+    if target.len() == 0 {
+        return ""
+    }
+    if tool.contains("read") or tool.contains("view") or tool.contains("list") {
+        return "read_file(" + target + ")"
+    }
+    return "write_file(" + target + ")"
+}
+
+/#
+A rule of either CLI in words, for a person who must approve it: `run \`ls\``,
+`read \`/a\``, `write \`/a\``, or `use the X tool`.
+@param rule  The rule.
+@returns     The words.
+@since 0.1
+#/
+export fn describe_rule(rule : string) -> string {
+    val open_at : int32 = cast<int32>(rule.find("("))
+    if open_at <= 0 or not rule.ends_with(")") {
+        return "use the " + rule + " tool"
+    }
+    val kind : string = rule.substring(0, open_at)
+    val target : string = rule.substring(open_at + 1, rule.len() - 1)
+    if kind == "command" or kind == "Bash" {
+        return "run `" + target + "`"
+    }
+    if kind == "read_file" or kind == "Read" {
+        return "read `" + target + "`"
+    }
+    if kind == "Edit" and target.starts_with("//") {
+        return "write `" + target.substring(1, target.len()) + "`"
+    }
+    return "write `" + target + "`"
+}
+
+/#
+Adds rules to the `permissions.allow` of a Antigravity settings file, keeping every other
+setting.
+@param path   The settings file (it is created when missing).
+@param rules  The rules.
+@returns      The rules it added (the ones to take back with `antigravity_revoke`); empty when
+              they were all there, or the file could not be written.
+@since 0.1
+#/
+export fn antigravity_grant(path : string, rules : array<string>) -> array<string> {
+    var root : encoding.json.JsonValue = __load_settings(path)
+    var current : array<string> = __allow_list(root)
+    var added : array<string> = []
+    for var r in rules {
+        if not current.contains(r) and not added.contains(r) {
+            added.append(r)
+            current.append(r)
+        }
+    }
+    if added.len() > 0 and not __save_settings(path, root, current) {
+        return []
+    }
+    return added
+}
+
+/#
+Takes rules back out of a Antigravity settings file; deletes the file when nothing is left but
+an empty `permissions.allow`.
+@param path   The settings file.
+@param rules  The rules `antigravity_grant` added.
+@since 0.1
+#/
+export fn antigravity_revoke(path : string, rules : array<string>) {
+    if rules.len() == 0 or not fs.exists(path) {
+        return
+    }
+    var root : encoding.json.JsonValue = __load_settings(path)
+    var kept : array<string> = []
+    for var r in __allow_list(root) {
+        if not rules.contains(r) {
+            kept.append(r)
+        }
+    }
+    if kept.len() == 0 and root.keys().len() == 1 and root.has("permissions") and root["permissions"].keys().len() == 1 {
+        try {
+            fs.remove(path)
+        } catch {
+        }
+        return
+    }
+    _ = __save_settings(path, root, kept)
+}
+
+fn __load_settings(path : string) -> encoding.json.JsonValue {
+    if fs.exists(path) {
+        try {
+            val root : encoding.json.JsonValue = encoding.json.parse(io.file.read_file(path))
+            if root.is_object() {
+                return root
+            }
+        } catch {
+        }
+    }
+    return encoding.json.json_object()
+}
+
+fn __allow_list(root : encoding.json.JsonValue) -> array<string> {
+    var out : array<string> = []
+    if root.has("permissions") and root["permissions"].is_object() and root["permissions"].has("allow") {
+        val allow : encoding.json.JsonValue = root["permissions"]["allow"]
+        var i : int32 = 0
+        while allow.is_array() and i < allow.len() {
+            if allow[i].is_string() {
+                out.append(allow[i].as_string())
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn __save_settings(path : string, var root : encoding.json.JsonValue, rules : array<string>) -> bool {
+    var perms : encoding.json.JsonValue = encoding.json.json_object()
+    if root.has("permissions") and root["permissions"].is_object() {
+        perms = root["permissions"]
+    }
+    var allow : encoding.json.JsonValue = encoding.json.json_array()
+    for var r in rules {
+        allow.push(encoding.json.json_string(r))
+    }
+    perms.set("allow", allow)
+    var doc : encoding.json.JsonValue = root
+    doc.set("permissions", perms)
+    try {
+        val slash : int32 = __last_slash(path)
+        if slash > 0 and not fs.is_dir(path.substring(0, slash)) {
+            fs.mkdir_all(path.substring(0, slash))
+        }
+        fs.write_text_atomic(path, encoding.json.stringify_pretty(doc, 2) + "\n")
+        return true
+    } catch {
+        return false
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// A turn.
+// ---------------------------------------------------------------------------
+
+/# How a turn ended. @since 0.1 #/
+export enum TurnStatus {
+    /# The assistant answered. #/
+    DONE,
+    /# The turn failed: see `TurnOutcome.failure`. #/
+    FAILED,
+    /# `Watcher.should_stop` asked for it. #/
+    STOPPED,
+    /# No answer, because tool calls were refused (Claude: rules were found; Antigravity: the result has `denied_actions`): see `TurnOutcome.denied_rules`. Not a failure: the steps still running are closed as done. #/
+    BLOCKED
+}
+
+/# Why a turn failed. @since 0.1 #/
+export enum Failure {
+    NONE,
+    /# The CLI reported an error (Claude `is_error`, Antigravity `status` not `SUCCESS`). #/
+    CLI_ERROR,
+    /# Nothing came for the idle timeout: the process was killed; the next turn resumes. #/
+    TIMED_OUT,
+    /# The CLI's process ended during the turn. #/
+    EXITED,
+    /# The turn could not be written to the CLI. #/
+    WRITE_FAILED,
+    /# The CLI could not be started. #/
+    START_FAILED
+}
+
+/#
+What a turn gave.
+@since 0.1
+#/
+export class TurnOutcome {
+    /# How it ended. #/
+    var status : enum TurnStatus
+    /# Why it failed (`NONE` otherwise). #/
+    var failure : enum Failure
+    /# The answer (trimmed), `""` when there is none. #/
+    var answer : string
+    /# The CLI's error text, for `FAILED`. #/
+    var error : string
+    /# The rules that would allow the refused calls. With live permissions, a `permission_denials` gives none (the person was asked during the turn); a shell redirection still gives its `Edit` rule. #/
+    var denied_rules : array<string>
+    /# The tool calls, in order. #/
+    var steps : array<Step>
+    /# The session id after the turn. #/
+    var session_id : string
+    /# How long the turn took, in milliseconds. #/
+    var duration_ms : int64
+    /# The CLI's final event (`result`), `null` when none came. #/
+    var result : encoding.json.JsonValue
+    /#
+    The plan's limits as Claude Code last told them in the turn (its `rate_limit_event`'s `rate_limit_info`: `status`,
+    `rateLimitType`, `utilization`, `resetsAt`, `unifiedWindows`...), `null` when none came.
+    @since 0.2.1
+    #/
+    var rate_limit : encoding.json.JsonValue
+
+    /# An empty outcome (done, nothing). #/
+    fn init() {
+        self.status = TurnStatus.DONE
+        self.failure = Failure.NONE
+        self.answer = ""
+        self.error = ""
+        self.denied_rules = []
+        self.steps = []
+        self.session_id = ""
+        self.duration_ms = 0
+        self.result = encoding.json.json_null()
+        self.rate_limit = encoding.json.json_null()
+    }
+
+    /# @returns The files the turn edited (relative to the session's folder when under it), once each; a refused call edited nothing. #/
+    fn edited_files() -> array<string> {
+        var out : array<string> = []
+        for var s in self.steps {
+            if s.kind == "edit" and s.file.len() > 0 and s.status != StepStatus.DENIED and not out.contains(s.file) {
+                out.append(s.file)
+            }
+        }
+        return out
+    }
+
+    /# @returns `done`, `failed`, `stopped` or `blocked`. #/
+    fn status_text() -> string {
+        match (self.status) {
+            TurnStatus.DONE: return "done"
+            TurnStatus.FAILED: return "failed"
+            TurnStatus.STOPPED: return "stopped"
+            TurnStatus.BLOCKED: return "blocked"
+        }
+        return "done"
+    }
+}
+
+/#
+Called during a turn. Every method does nothing by default; override what is needed.
+@since 0.1
+#/
+export class Watcher {
+    /# Builds the base. #/
+    fn init() {
+    }
+
+    /# A step started, or changed (its status). #/
+    virtual fn on_step(step : Step) var {
+    }
+
+    /# One event of the CLI, as it came (a JSON object). #/
+    virtual fn on_event(event : encoding.json.JsonValue) var {
+    }
+
+    /# Text the CLI wrote on its standard error; it never ends a turn nor counts as activity. #/
+    virtual fn on_stderr(text : string) var {
+    }
+
+    /# A line about the session: started (pid, folder, resumed id), turn sent, turn finished, a denied rule, a timeout, an exit. #/
+    virtual fn on_log(line : string) var {
+    }
+
+    /# Asked about every 200 ms during a turn: `true` stops it (SIGTERM, then a kill after 2 s; ACP: `session/cancel`). #/
+    virtual fn should_stop() var -> bool {
+        return false
+    }
+
+    /#
+    ACP: the agent asks to make a tool call. The answer is one of the request's options
+    (`request.option_of("allow_once")`...); the default refuses (`""`: cancelled).
+    @param request  The request: the tool call and the agent's options.
+    @param step     The step of that call (a `Step` made for it when the agent announced none).
+    @returns        The chosen option's id, or `""`.
+    #/
+    virtual fn on_permission(request : ai.acp.PermissionRequest, step : Step) var -> string {
+        return ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A session.
+// ---------------------------------------------------------------------------
+
+/#
+One CLI process, kept across turns, resumed by its session id when it is started again.
+One turn at a time.
+@since 0.1
+#/
+export class Session {
+    private var opts : Options
+    private var conv_id : string
+    private var child : array<process.Child>
+    private var out : array<io.stream.Reader>
+    private var err : array<io.stream.Reader>
+    private var into : array<io.stream.Writer>
+    private var lines : io.lines.LineSplitter
+    private var restart_pending : bool
+    private var idle_ms : int64
+    private var binary : string
+    // Per turn.
+    private var steps : array<Step>
+    private var rules : array<string>
+    private var calls : array<string>
+    private var calls_ended : array<bool>
+    private var cwd_real : string
+    // ACP: the client (0 or 1 element) and its process id.
+    private var acp : array<ai.acp.Client>
+    private var acp_pid : int32
+
+    /#
+    A session, not started yet: the first turn starts it.
+    @param options     How to launch it.
+    @param session_id  A conversation to resume (`""` for a new one).
+    #/
+    fn init(options : Options, session_id : string = "") {
+        self.opts = options.copy()
+        self.conv_id = session_id
+        self.child = []
+        self.out = []
+        self.err = []
+        self.into = []
+        self.lines = io.lines.LineSplitter()
+        self.restart_pending = false
+        self.idle_ms = DEFAULT_IDLE_TIMEOUT_MS
+        self.binary = ""
+        self.steps = []
+        self.rules = []
+        self.calls = []
+        self.calls_ended = []
+        self.cwd_real = ""
+        self.acp = []
+        self.acp_pid = 0
+    }
+
+    /# @returns The launch options (a copy). #/
+    fn options() -> Options { return self.opts.copy() }
+    /# @returns The conversation id, `""` before the CLI gave one. #/
+    fn session_id() -> string { return self.conv_id }
+    /# @returns The program that was started (`""` before). #/
+    fn resolved_binary() -> string { return self.binary }
+    /# @returns `true` while its process runs. #/
+    fn is_running() -> bool { return self.child.len() > 0 or self.acp.len() > 0 }
+    /# @returns `true` when permissions are asked during the turn (Claude with a permission prompt tool). #/
+    fn live_permissions() -> bool { return self.opts.live_permissions() }
+
+    /# @returns The process id, `0` when none runs. #/
+    fn pid() -> int32 {
+        if self.acp.len() > 0 {
+            return self.acp_pid
+        }
+        if self.child.len() == 0 {
+            return 0
+        }
+        return self.child[0].pid()
+    }
+
+    /# @param ms How long a turn may stay silent before it is killed. #/
+    fn set_idle_timeout_ms(ms : int64) var {
+        self.idle_ms = ms
+    }
+
+    /#
+    Starts the process now (the first turn does it otherwise).
+    @param watcher  Gets the log line.
+    @throws AgentCliException  When it cannot be started.
+    #/
+    fn start(var watcher : Watcher) var {
+        if self.child.len() > 0 or self.acp.len() > 0 {
+            return
+        }
+        if self.opts.dialect == Dialect.ACP {
+            self.__start_acp(watcher)
+            return
+        }
+        self.binary = find_binary(self.opts.command)
+        var cmd : process.Command = process.Command.create(self.binary)
+        for var a in self.opts.args(self.conv_id) {
+            _ = cmd.arg(a)
+        }
+        if self.opts.cwd.len() > 0 and self.opts.cwd != "." {
+            _ = cmd.current_dir(self.opts.cwd)
+        }
+        val home : string = os.get_env_or("HOME", "")
+        val path : string = os.get_env_or("PATH", "")
+        if home.len() > 0 and not (":" + path + ":").contains(":" + home + "/.gemini/bin:") {
+            _ = cmd.env("PATH", home + "/.gemini/bin:" + path)
+        }
+        var i : int32 = 0
+        while i < self.opts.env_names.len() {
+            _ = cmd.env(self.opts.env_names[i], self.opts.env_values[i])
+            i = i + 1
+        }
+        _ = cmd.stdin(process.Stdio.PIPE).stdout(process.Stdio.PIPE).stderr(process.Stdio.PIPE)
+        try {
+            var c : process.Child = cmd.start()
+            self.child = [c]
+            self.out = [c.stdout()]
+            self.err = [c.stderr()]
+            self.into = [c.stdin()]
+        } catch (e : Exception) {
+            var why : string = e.message
+            if why.len() == 0 {
+                why = e.to_string()
+            }
+            throw AgentCliException("cannot start " + self.binary + " (" + why + ")")
+        }
+        self.lines = io.lines.LineSplitter()
+        self.restart_pending = false
+        var where : string = self.opts.cwd
+        if where.len() == 0 {
+            where = "."
+        }
+        var resumed : string = "a new conversation"
+        if self.conv_id.len() > 0 {
+            resumed = "resuming " + self.conv_id
+        }
+        watcher.on_log("started " + self.binary + " (pid " + self.pid().to_string() + ") in " + where + ", " + resumed)
+    }
+
+    /#
+    Takes new launch options; the process is stopped now and started again, resuming the
+    same conversation, at the next turn.
+    @param options  The new options.
+    #/
+    fn restart(options : Options) var {
+        self.opts = options.copy()
+        self.close()
+    }
+
+    /# Forgets the conversation (a new folder, say): the next turn starts a new one. #/
+    fn forget_session() var {
+        self.close()
+        self.conv_id = ""
+    }
+
+    /# Ends the process gently: its input closed, 500 ms to end, then killed. Idempotent. #/
+    fn close() var {
+        if self.acp.len() > 0 {
+            self.acp[0].close()
+            self.acp = []
+            self.acp_pid = 0
+            return
+        }
+        if self.child.len() == 0 {
+            return
+        }
+        try {
+            self.into[0].close()
+        } catch {
+        }
+        if not self.child[0].wait_timeout(time.Duration.from_millis(500)) {
+            self.child[0].kill()
+            _ = self.child[0].wait_timeout(time.Duration.from_millis(500))
+        }
+        self.__drop()
+    }
+
+    /# Kills the process at once. #/
+    fn kill() var {
+        if self.acp.len() > 0 {
+            self.close()
+            return
+        }
+        if self.child.len() == 0 {
+            return
+        }
+        self.child[0].kill()
+        _ = self.child[0].wait_timeout(time.Duration.from_millis(500))
+        self.__drop()
+    }
+
+    private fn __drop() var {
+        self.child = []
+        self.out = []
+        self.err = []
+        self.into = []
+        self.lines = io.lines.LineSplitter()
+    }
+
+    // SIGTERM, then up to 2 s for the end of its output, then a kill.
+    private fn __stop_running() var {
+        if self.child.len() == 0 {
+            return
+        }
+        try {
+            self.child[0].signal(os.signal.Signal.SIGTERM)
+        } catch {
+        }
+        var k : int32 = 0
+        var ended : bool = false
+        while k < 20 and not ended {
+            if self.child[0].stdout_ready(time.Duration.from_millis(100)) {
+                if self.out[0].read(65536).len() == 0 {
+                    ended = true
+                }
+            }
+            k = k + 1
+        }
+        self.kill()
+    }
+
+    /#
+    Runs one turn: sends the prompt, follows the events until the CLI's `result`, and gives
+    the outcome. The process is started (resuming the conversation) when none runs.
+    @param prompt   What the person says.
+    @param watcher  Called during the turn.
+    @returns        The outcome; a failure is an outcome, not an exception.
+    #/
+    fn turn(prompt : string, var watcher : Watcher) var -> TurnOutcome {
+        val started : int64 = __now_ms()
+        var o : TurnOutcome = TurnOutcome()
+        self.steps = []
+        self.rules = []
+        self.calls = []
+        self.calls_ended = []
+        self.cwd_real = ""
+        if self.opts.cwd.len() > 0 and self.opts.cwd != "." {
+            try {
+                self.cwd_real = fs.real_path(self.opts.cwd)
+            } catch {
+                self.cwd_real = self.opts.cwd
+            }
+        } else {
+            try {
+                self.cwd_real = fs.real_path(".")
+            } catch {
+                self.cwd_real = ""
+            }
+        }
+        try {
+            self.start(watcher)
+        } catch (e : AgentCliException) {
+            return self.__fail(o, Failure.START_FAILED, e.message, started, watcher)
+        }
+        if self.opts.dialect == Dialect.ACP {
+            return self.__turn_acp(prompt, o, started, watcher)
+        }
+        var line : encoding.json.JsonValue = encoding.json.json_object()
+        var msg : encoding.json.JsonValue = encoding.json.json_object()
+        msg.set("role", encoding.json.json_string("user"))
+        msg.set("content", encoding.json.json_string(prompt))
+        if self.opts.dialect == Dialect.ANTIGRAVITY {
+            line.set("event", encoding.json.json_string("user"))
+        } else {
+            line.set("type", encoding.json.json_string("user"))
+        }
+        line.set("message", msg)
+        try {
+            _ = self.into[0].write(encoding.json.stringify(line) + "\n")
+            self.into[0].flush()
+        } catch (e : Exception) {
+            self.kill()
+            return self.__fail(o, Failure.WRITE_FAILED, "could not write to the CLI", started, watcher)
+        }
+        watcher.on_log("turn sent to pid " + self.pid().to_string())
+        var last_output : int64 = __now_ms()
+        while true {
+            if watcher.should_stop() {
+                self.__stop_running()
+                o.status = TurnStatus.STOPPED
+                // A stopped turn asks for nothing.
+                self.rules = []
+                self.__close_running(StepStatus.STOPPED, watcher)
+                return self.__finish(o, started, watcher)
+            }
+            self.__drain_stderr(watcher)
+            if self.lines.has_line() {
+                val text : string = self.lines.next_line()
+                if text.trim().len() == 0 {
+                    continue
+                }
+                var ev : encoding.json.JsonValue = encoding.json.json_null()
+                try {
+                    ev = encoding.json.parse(text)
+                } catch {
+                    continue
+                }
+                if not ev.is_object() {
+                    continue
+                }
+                watcher.on_event(ev)
+                if self.__on_event(ev, o, watcher) {
+                    return self.__finish(o, started, watcher)
+                }
+                continue
+            }
+            if self.child[0].stdout_ready(time.Duration.from_millis(200)) {
+                val piece : string = self.out[0].read(65536)
+                if piece.len() == 0 {
+                    watcher.on_log("the CLI's process ended during the turn")
+                    self.__drop()
+                    return self.__fail(o, Failure.EXITED, "the CLI's process ended during the turn", started, watcher)
+                }
+                self.lines.push(piece)
+                last_output = __now_ms()
+            } else if __now_ms() - last_output > self.idle_ms {
+                watcher.on_log("turn silent for " + (self.idle_ms / 1000).to_string() + " s: process killed")
+                self.kill()
+                return self.__fail(o, Failure.TIMED_OUT, "the turn was silent for " + (self.idle_ms / 1000).to_string() + " s", started, watcher)
+            }
+        }
+        return o
+    }
+
+    /#
+    Runs one turn with rules granted for that turn only, then takes them back: Claude starts
+    again (resuming) with the rules added to `--allowedTools`; Antigravity gets them in its
+    settings file (`Options.antigravity_settings`) for the turn. The next turn starts again
+    without them.
+    @param prompt   What the person says.
+    @param grants   The rules (from `TurnOutcome.denied_rules`).
+    @param watcher  Called during the turn.
+    @returns        The outcome.
+    #/
+    fn turn_with_grants(prompt : string, grants : array<string>, var watcher : Watcher) var -> TurnOutcome {
+        val saved : Options = self.opts.copy()
+        if self.opts.dialect == Dialect.CLAUDE {
+            var wider : Options = saved.copy()
+            for var r in grants {
+                if not wider.allowed.contains(r) {
+                    wider.allowed.append(r)
+                }
+            }
+            self.restart(wider)
+            var o : TurnOutcome = self.turn(prompt, watcher)
+            self.restart(saved)
+            return o
+        }
+        if self.opts.dialect == Dialect.ACP {
+            // ACP asks during the turn: there is nothing to grant beforehand
+            return self.turn(prompt, watcher)
+        }
+        val added : array<string> = antigravity_grant(saved.antigravity_settings, grants)
+        self.close()
+        var o2 : TurnOutcome = self.turn(prompt, watcher)
+        antigravity_revoke(saved.antigravity_settings, added)
+        self.close()
+        return o2
+    }
+
+    private fn __drain_stderr(var watcher : Watcher) var {
+        if self.child.len() == 0 {
+            return
+        }
+        var k : int32 = 0
+        while k < 8 and self.child[0].stderr_ready(time.Duration.from_millis(0)) {
+            val t : string = self.err[0].read(1024)
+            if t.len() == 0 {
+                return
+            }
+            watcher.on_stderr(t)
+            k = k + 1
+        }
+    }
+
+    private fn __fail(var o : TurnOutcome, f : enum Failure, why : string, started : int64, var watcher : Watcher) var -> TurnOutcome {
+        o.status = TurnStatus.FAILED
+        o.failure = f
+        o.error = why
+        self.__close_running(StepStatus.FAILED, watcher)
+        return self.__finish(o, started, watcher)
+    }
+
+    private fn __finish(var o : TurnOutcome, started : int64, var watcher : Watcher) var -> TurnOutcome {
+        o.steps = self.steps
+        o.session_id = self.conv_id
+        o.duration_ms = __now_ms() - started
+        o.denied_rules = self.rules
+        val d : int64 = o.duration_ms
+        watcher.on_log("turn " + o.status_text() + " in " + (d / 1000).to_string() + "." + ((d % 1000) / 100).to_string() + " s")
+        return o
+    }
+
+    private fn __close_running(s : enum StepStatus, var watcher : Watcher) var {
+        for var st in self.steps {
+            if st.status == StepStatus.RUNNING {
+                st.__end(s)
+                watcher.on_step(st)
+            }
+        }
+    }
+
+    private fn __add_rule(rule : string, var watcher : Watcher) var {
+        if rule.len() > 0 and not self.rules.contains(rule) {
+            self.rules.append(rule)
+            watcher.on_log("denied, rule '" + rule + "'")
+        }
+    }
+
+    // One event; `true` at the end of the turn (the outcome is filled).
+    private fn __on_event(ev : encoding.json.JsonValue, var o : TurnOutcome, var watcher : Watcher) var -> bool {
+        if self.opts.dialect == Dialect.ANTIGRAVITY {
+            return self.__on_antigravity(ev, o, watcher)
+        }
+        return self.__on_claude(ev, o, watcher)
+    }
+
+    private fn __on_claude(ev : encoding.json.JsonValue, var o : TurnOutcome, var watcher : Watcher) var -> bool {
+        val kind : string = __str(ev, "type")
+        if kind == "rate_limit_event" {
+            if ev.has("rate_limit_info") and ev.get("rate_limit_info").is_object() {
+                o.rate_limit = ev.get("rate_limit_info")
+            }
+            return false
+        }
+        if kind == "system" {
+            val id : string = __str(ev, "session_id")
+            if id.len() > 0 {
+                self.conv_id = id
+            }
+            return false
+        }
+        if kind == "assistant" or kind == "user" {
+            if not ev.has("message") or not ev["message"].is_object() {
+                return false
+            }
+            val content : encoding.json.JsonValue = ev["message"]["content"]
+            var i : int32 = 0
+            while content.is_array() and i < content.len() {
+                val item : encoding.json.JsonValue = content[i]
+                val t : string = __str(item, "type")
+                if t == "tool_use" {
+                    var input : encoding.json.JsonValue = encoding.json.json_object()
+                    if item.has("input") and item["input"].is_object() {
+                        input = item["input"]
+                    }
+                    var name : string = __str(item, "name")
+                    if name.len() == 0 {
+                        name = "tool"
+                    }
+                    var st : Step = Step(self.steps.len() + 1, __str(item, "id"), name, input, self.cwd_real)
+                    self.steps.append(st)
+                    watcher.on_step(st)
+                } else if t == "tool_result" {
+                    val at : int32 = self.__step_by_id(__str(item, "tool_use_id"))
+                    if at >= 0 {
+                        var failed : bool = false
+                        if item.has("is_error") and item["is_error"].is_bool() {
+                            failed = item["is_error"].as_bool()
+                        }
+                        var st2 : Step = self.steps[at]
+                        if failed {
+                            st2.__end(StepStatus.FAILED)
+                        } else {
+                            st2.__end(StepStatus.DONE)
+                        }
+                        watcher.on_step(st2)
+                    }
+                    // A shell redirection is checked apart from its command: it needs an Edit rule.
+                    val txt : string = __str(item, "content")
+                    val marker : string = "Output redirection to '"
+                    val m : int32 = cast<int32>(txt.find(marker))
+                    if m >= 0 {
+                        val rest : string = txt.substring(m + marker.len(), txt.len())
+                        val q : int32 = cast<int32>(rest.find("'"))
+                        if q > 0 {
+                            self.__add_rule("Edit(/" + rest.substring(0, q) + ")", watcher)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            return false
+        }
+        if kind != "result" {
+            return false
+        }
+        val id2 : string = __str(ev, "session_id")
+        if id2.len() > 0 {
+            self.conv_id = id2
+        }
+        if ev.has("permission_denials") and ev["permission_denials"].is_array() {
+            val denials : encoding.json.JsonValue = ev["permission_denials"]
+            var d : int32 = 0
+            while d < denials.len() {
+                val den : encoding.json.JsonValue = denials[d]
+                val at2 : int32 = self.__step_by_id(__str(den, "tool_use_id"))
+                if at2 >= 0 {
+                    var st3 : Step = self.steps[at2]
+                    st3.__end(StepStatus.DENIED)
+                    watcher.on_step(st3)
+                }
+                var input2 : encoding.json.JsonValue = encoding.json.json_object()
+                if den.has("tool_input") and den["tool_input"].is_object() {
+                    input2 = den["tool_input"]
+                }
+                // With live permissions the person was asked during the turn: no rule after it.
+                if not self.opts.live_permissions() {
+                    self.__add_rule(claude_rule_for(__str(den, "tool_name"), input2), watcher)
+                }
+                d = d + 1
+            }
+        }
+        o.result = ev
+        o.answer = __str(ev, "result").trim()
+        var is_error : bool = false
+        if ev.has("is_error") and ev["is_error"].is_bool() {
+            is_error = ev["is_error"].as_bool()
+        }
+        if is_error {
+            o.status = TurnStatus.FAILED
+            o.failure = Failure.CLI_ERROR
+            o.error = o.answer
+            if o.error.len() == 0 {
+                o.error = __str(ev, "subtype")
+            }
+            self.__close_running(StepStatus.FAILED, watcher)
+        } else if o.answer.len() == 0 and self.rules.len() > 0 {
+            // Not a failure: the turn ended, waiting for a permission.
+            o.status = TurnStatus.BLOCKED
+            self.__close_running(StepStatus.DONE, watcher)
+        } else {
+            o.status = TurnStatus.DONE
+            self.__close_running(StepStatus.DONE, watcher)
+        }
+        return true
+    }
+
+    private fn __step_by_id(id : string) -> int32 {
+        if id.len() == 0 {
+            return -1
+        }
+        var i : int32 = 0
+        while i < self.steps.len() {
+            if self.steps[i].call_id == id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    private fn __on_antigravity(ev : encoding.json.JsonValue, var o : TurnOutcome, var watcher : Watcher) var -> bool {
+        val kind : string = __str(ev, "event")
+        if kind == "step_update" and ev.has("step_update") and ev["step_update"].is_object() {
+            self.__antigravity_step(ev["step_update"], watcher)
+            return false
+        }
+        if kind != "result" or not ev.has("result") or not ev["result"].is_object() {
+            return false
+        }
+        val r : encoding.json.JsonValue = ev["result"]
+        val id : string = __str(r, "conversation_id")
+        if id.len() > 0 {
+            self.conv_id = id
+        }
+        if r.has("denied_actions") and r["denied_actions"].is_array() and self.rules.len() == 0 {
+            self.__antigravity_denied_actions(r["denied_actions"], watcher)
+        }
+        o.result = ev
+        o.answer = __str(r, "response").trim()
+        if __str(r, "status") != "SUCCESS" {
+            o.status = TurnStatus.FAILED
+            o.failure = Failure.CLI_ERROR
+            o.error = __str(r, "error")
+            if o.error.len() == 0 {
+                o.error = "turn failed"
+            }
+            self.__close_running(StepStatus.FAILED, watcher)
+        } else if o.answer.len() == 0 and r.has("denied_actions") {
+            // Not a failure: the turn ended, waiting for a permission (even when no call matches).
+            o.status = TurnStatus.BLOCKED
+            self.__close_running(StepStatus.DONE, watcher)
+        } else {
+            o.status = TurnStatus.DONE
+            self.__close_running(StepStatus.DONE, watcher)
+        }
+        return true
+    }
+
+    // A step_update: the state machine of a tool, matched by name (Antigravity gives no id), and
+    // the bookkeeping of denials. CANCELED is not a final state.
+    private fn __antigravity_step(step : encoding.json.JsonValue, var watcher : Watcher) var {
+        val tool : string = __str(step, "tool_name")
+        if tool.len() == 0 {
+            return
+        }
+        val state : string = __str(step, "state").upper()
+        var params : encoding.json.JsonValue = encoding.json.json_object()
+        var denied : bool = false
+        if step.has("tool_info") and step["tool_info"].is_object() {
+            val info : encoding.json.JsonValue = step["tool_info"]
+            if info.has("parameters") and info["parameters"].is_object() {
+                params = info["parameters"]
+            }
+            denied = info.has("error") and __str(info["error"], "message").contains("permission check failed")
+        }
+        val over : bool = state == "DONE" or state == "SUCCESS" or state == "ERROR" or state == "FAILED"
+        // The calls of the turn and whether they ended, for denied_actions: tool steps only.
+        val is_call : bool = __str(step, "step_type") == "tool" and step.has("tool_info")
+        val rule : string = antigravity_rule_for(tool, params)
+        if is_call and rule.len() > 0 {
+            var c : int32 = self.calls.len() - 1
+            while c >= 0 and (self.calls[c] != rule or self.calls_ended[c]) {
+                c = c - 1
+            }
+            if c < 0 {
+                self.calls.append(rule)
+                self.calls_ended.append(over)
+            } else if over {
+                self.calls_ended[c] = true
+            }
+        }
+        if is_call and state == "ERROR" and denied {
+            self.__add_rule(rule, watcher)
+        }
+        var at : int32 = self.steps.len() - 1
+        while at >= 0 and not (self.steps[at].tool == tool and self.steps[at].status == StepStatus.RUNNING) {
+            at = at - 1
+        }
+        if at < 0 {
+            var st : Step = Step(self.steps.len() + 1, "", tool, params, self.cwd_real)
+            self.steps.append(st)
+            watcher.on_step(st)
+            if not over {
+                return
+            }
+            at = self.steps.len() - 1
+        } else if not over {
+            return
+        }
+        var st2 : Step = self.steps[at]
+        if denied {
+            st2.__end(StepStatus.DENIED)
+        } else if state == "ERROR" or state == "FAILED" {
+            st2.__end(StepStatus.FAILED)
+        } else {
+            st2.__end(StepStatus.DONE)
+        }
+        watcher.on_step(st2)
+    }
+
+    // A refusal reported only at the end (several tools asked at once, all cancelled): the
+    // calls of the denied kind that never ended, else the last call of that kind.
+    private fn __antigravity_denied_actions(actions : encoding.json.JsonValue, var watcher : Watcher) var {
+        var i : int32 = 0
+        while i < actions.len() {
+            val action : string = __str(actions[i], "action").lower()
+            var prefix : string = ""
+            if action.contains("read") or action.contains("view") {
+                prefix = "read_file("
+            } else if action.contains("write") or action.contains("edit") {
+                prefix = "write_file("
+            } else if action == "command" {
+                prefix = "command("
+            }
+            var found : bool = false
+            if prefix.len() > 0 {
+                var c : int32 = 0
+                while c < self.calls.len() {
+                    if not self.calls_ended[c] and self.calls[c].starts_with(prefix) {
+                        self.__add_rule(self.calls[c], watcher)
+                        found = true
+                    }
+                    c = c + 1
+                }
+                c = self.calls.len() - 1
+                while not found and c >= 0 {
+                    if self.calls[c].starts_with(prefix) {
+                        self.__add_rule(self.calls[c], watcher)
+                        found = true
+                    }
+                    c = c - 1
+                }
+            }
+            if not found {
+                watcher.on_log("denied '" + action + "', but no tool call of the turn matches it")
+            }
+            i = i + 1
+        }
+    }
+
+    // ACP: starts the agent in its folder, opens the conversation, then the session (resumed
+    // when the agent can).
+    private fn __start_acp(var watcher : Watcher) var {
+        self.binary = find_binary(self.opts.command)
+        var cmd : process.Command = process.Command.create(self.binary)
+        for var a in self.opts.args(self.conv_id) {
+            _ = cmd.arg(a)
+        }
+        var dir : string = self.opts.cwd
+        if dir.len() == 0 or dir == "." {
+            dir = "."
+        } else {
+            // the agent resolves relative paths against its own folder, not the session's
+            _ = cmd.current_dir(dir)
+        }
+        val home : string = os.get_env_or("HOME", "")
+        val path : string = os.get_env_or("PATH", "")
+        if home.len() > 0 and not (":" + path + ":").contains(":" + home + "/.gemini/bin:") {
+            _ = cmd.env("PATH", home + "/.gemini/bin:" + path)
+        }
+        var i : int32 = 0
+        while i < self.opts.env_names.len() {
+            _ = cmd.env(self.opts.env_names[i], self.opts.env_values[i])
+            i = i + 1
+        }
+        var full : string = dir
+        try {
+            full = fs.real_path(dir)
+        } catch {
+        }
+        try {
+            var t : ai.acp.ProcessTransport = ai.acp.ProcessTransport(cmd)
+            self.acp_pid = t.pid()
+            var tr : encoding.jsonrpc.Transport = t
+            var c : ai.acp.Client = ai.acp.Client(tr, "ai_agent_cli", "0.2")
+            c.initialize()
+            var resumed : string = "a new conversation"
+            if self.conv_id.len() > 0 and c.can_load_session() {
+                var quiet : ai.acp.ClientHandler = ai.acp.ClientHandler()
+                try {
+                    c.load_session(self.conv_id, full, self.opts.mcp_servers, quiet)
+                    resumed = "resuming " + self.conv_id
+                } catch (e : ai.acp.AcpException) {
+                    watcher.on_log("could not resume " + self.conv_id + " (" + e.message + "): a new conversation")
+                    self.conv_id = ""
+                }
+            } else {
+                self.conv_id = ""
+            }
+            if self.conv_id.len() == 0 {
+                self.conv_id = c.new_session(full, self.opts.mcp_servers)
+            }
+            self.acp = [c]
+            watcher.on_log("started " + self.binary + " (ACP, " + c.agent_name() + " " + c.agent_version() + ", pid " + self.acp_pid.to_string() + ") in " + dir + ", " + resumed)
+        } catch (e : Exception) {
+            var why : string = e.message
+            if why.len() == 0 {
+                why = e.to_string()
+            }
+            self.acp = []
+            self.acp_pid = 0
+            throw AgentCliException("cannot start " + self.binary + " in ACP mode (" + why + ")")
+        }
+    }
+
+    // ACP: one session/prompt; the updates become steps, the permissions go to the watcher.
+    private fn __turn_acp(prompt : string, var o : TurnOutcome, started : int64, var watcher : Watcher) var -> TurnOutcome {
+        var h : __AcpTurn = __AcpTurn(watcher, self.cwd_real)
+        watcher.on_log("turn sent to pid " + self.acp_pid.to_string() + " (ACP)")
+        var stop : string = ""
+        try {
+            stop = self.acp[0].prompt(self.conv_id, prompt, h)
+        } catch (e : ai.acp.AcpException) {
+            self.steps = h.steps
+            if e.code() == 0 {
+                watcher.on_log("the agent's process ended during the turn")
+                self.close()
+                return self.__fail(o, Failure.EXITED, e.message, started, watcher)
+            }
+            return self.__fail(o, Failure.CLI_ERROR, e.message, started, watcher)
+        }
+        self.steps = h.steps
+        o.answer = h.answer.trim()
+        var r : encoding.json.JsonValue = encoding.json.json_object()
+        r.set("stopReason", encoding.json.json_string(stop))
+        o.result = r
+        if stop == "cancelled" {
+            o.status = TurnStatus.STOPPED
+            self.__close_running(StepStatus.STOPPED, watcher)
+        } else if stop == "refusal" {
+            o.status = TurnStatus.FAILED
+            o.failure = Failure.CLI_ERROR
+            o.error = "the agent refused"
+            self.__close_running(StepStatus.FAILED, watcher)
+        } else {
+            o.status = TurnStatus.DONE
+            if stop != "end_turn" {
+                watcher.on_log("turn ended: " + stop)
+            }
+            self.__close_running(StepStatus.DONE, watcher)
+        }
+        return self.__finish(o, started, watcher)
+    }
+}
+
+// ACP: what the agent sends during a turn, as steps and an answer.
+class __AcpTurn extends ai.acp.ClientHandler {
+    var watcher : Watcher
+    var cwd : string
+    var steps : array<Step>
+    var answer : string
+    var stopping : bool
+
+    fn init(var watcher : Watcher, cwd : string) {
+        super.init()
+        self.watcher = watcher
+        self.cwd = cwd
+        self.steps = []
+        self.answer = ""
+        self.stopping = false
+    }
+
+    override fn on_update(u : ai.acp.Update) var {
+        val kind : string = u.kind()
+        if kind == "agent_message_chunk" {
+            self.answer = self.answer + u.text()
+        } else if kind == "tool_call" {
+            var st : Step = self.__step(u.tool_call_id(), u.raw())
+            self.__status(st, u.status())
+        } else if kind == "tool_call_update" {
+            var at : int32 = self.__find(u.tool_call_id())
+            if at >= 0 {
+                self.__status(self.steps[at], u.status())
+            }
+        }
+    }
+
+    override fn on_permission(request : ai.acp.PermissionRequest) var -> string {
+        var st : Step = self.__step(request.tool_call_id(), request.tool_call())
+        val option : string = self.watcher.on_permission(request, st)
+        if option.len() == 0 and self.watcher.should_stop() {
+            // the turn is being stopped: the step ends with it (STOPPED)
+            return option
+        }
+        if option.len() == 0 or option.starts_with("reject") or request.option_of("reject_once") == option or request.option_of("reject_always") == option {
+            if st.status == StepStatus.RUNNING {
+                st.__end(StepStatus.DENIED)
+                self.watcher.on_step(st)
+            }
+        }
+        return option
+    }
+
+    override fn should_stop() var -> bool {
+        if self.watcher.should_stop() {
+            self.stopping = true
+        }
+        return self.stopping
+    }
+
+    private fn __find(id : string) -> int32 {
+        var i : int32 = 0
+        while i < self.steps.len() {
+            if self.steps[i].call_id == id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // The step of a call: found by its id, or made from the call (agy names its tool in `name`).
+    private fn __step(id : string, call : encoding.json.JsonValue) var -> Step {
+        val at : int32 = self.__find(id)
+        if at >= 0 {
+            return self.steps[at]
+        }
+        var tool : string = __str(call, "name")
+        if tool.len() == 0 {
+            tool = __str(call, "title")
+        }
+        if tool.len() == 0 {
+            tool = "tool"
+        }
+        var input : encoding.json.JsonValue = encoding.json.json_object()
+        if call.has("rawInput") and call["rawInput"].is_object() {
+            input = call["rawInput"]
+        } else if call.has("args") and call["args"].is_object() {
+            input = call["args"]
+        }
+        var st : Step = Step(self.steps.len() + 1, id, tool, input, self.cwd)
+        self.steps.append(st)
+        self.watcher.on_step(st)
+        return st
+    }
+
+    private fn __status(var st : Step, status : string) var {
+        if st.status != StepStatus.RUNNING {
+            return
+        }
+        if status == "completed" {
+            st.__end(StepStatus.DONE)
+            self.watcher.on_step(st)
+        } else if status == "failed" {
+            // a call the cancel interrupted was stopped, not failed
+            st.__end(self.stopping ? StepStatus.STOPPED : StepStatus.FAILED)
+            self.watcher.on_step(st)
+        }
+    }
+}
+
+fn __str(o : encoding.json.JsonValue, key : string) -> string {
+    if o.is_object() and o.has(key) and o[key].is_string() {
+        return o[key].as_string()
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// As an ai.Model.
+// ---------------------------------------------------------------------------
+
+/#
+A session behind the `ai.Model` interface. The CLI keeps the conversation: `complete`
+sends the text of the chat's last user message as a turn. The assistant runs its own tools,
+so the reply has no tool calls, and a `Toolbox` or a structured format is refused (give the
+assistant MCP servers with `Options.mcp_configs` instead). A failed or stopped turn throws
+`ai.LlmException`; the turn's `result` event is the reply's `raw()`.
+`stream` runs the turn, then gives its steps and its answer as events.
+@since 0.1
+#/
+export class CliModel implements ai.Model {
+    private var session : Session
+    private var last : TurnOutcome
+
+    /# @param session The session (shared: the model runs its turns). #/
+    fn init(session : Session) {
+        self.session = session
+        self.last = TurnOutcome()
+    }
+
+    /# @returns The CLI's command. #/
+    fn name() -> string {
+        return self.session.options().command
+    }
+
+    /# @returns The outcome of the last turn (steps, denied rules, duration). #/
+    fn last_outcome() -> TurnOutcome {
+        return self.last
+    }
+
+    fn complete_with(chat : ai.Chat, tools : ai.Toolbox, format : array<ai.schema.Schema>, settings : struct ai.Settings) var -> ai.Reply {
+        if not tools.is_empty() {
+            throw ai.LlmException("an assistant CLI runs its own tools: give it MCP servers (Options.mcp_configs)")
+        }
+        if format.len() > 0 {
+            throw ai.LlmException("an assistant CLI gives no structured answer")
+        }
+        var prompt : string = ""
+        for var m in chat.messages() {
+            if m.role() == ai.Role.USER and m.text().len() > 0 {
+                prompt = m.text()
+            }
+        }
+        if prompt.len() == 0 {
+            throw ai.LlmException("no user message to send")
+        }
+        var w : Watcher = Watcher()
+        self.last = self.session.turn(prompt, w)
+        if self.last.status == TurnStatus.FAILED {
+            throw ai.LlmException(self.session.options().command + ": " + self.last.error)
+        }
+        if self.last.status == TurnStatus.STOPPED {
+            throw ai.LlmException(self.session.options().command + ": the turn was stopped")
+        }
+        var input_tokens : int64 = 0
+        var output_tokens : int64 = 0
+        if self.last.result.is_object() and self.last.result.has("usage") {
+            val u : encoding.json.JsonValue = self.last.result["usage"]
+            if u.has("input_tokens") and u["input_tokens"].is_int() {
+                input_tokens = u["input_tokens"].as_int()
+            }
+            if u.has("output_tokens") and u["output_tokens"].is_int() {
+                output_tokens = u["output_tokens"].as_int()
+            }
+        }
+        val msg : ai.Message = ai.Message(ai.Role.ASSISTANT, [ai.Block.of_text(self.last.answer)])
+        return ai.Reply(msg, ai.StopReason.END_TURN, ai.Usage(input_tokens, output_tokens), self.last.result)
+    }
+
+    fn stream_with(chat : ai.Chat, tools : ai.Toolbox, settings : struct ai.Settings) var -> ai.Stream {
+        val r : ai.Reply = self.complete_with(chat, tools, [], settings)
+        return OutcomeStream(self.last, r)
+    }
+}
+
+/#
+The events of a finished turn: one `TOOL_CALL_START` per step, the answer as `TEXT`, then
+`STOP`.
+@since 0.1
+#/
+export class OutcomeStream extends ai.Stream {
+    private val whole : ai.Reply
+    private var pieces : array<struct ai.Event>
+    private var pos : int32
+
+    /# @param o The turn. @param r Its reply. #/
+    fn init(o : TurnOutcome, r : ai.Reply) {
+        super.init()
+        self.whole = r
+        self.pieces = []
+        self.pos = 0
+        for var s in o.steps {
+            self.pieces.append({ kind: ai.EventKind.TOOL_CALL_START, text: s.label, tool_id: s.call_id, tool_name: s.tool })
+        }
+        if r.text().len() > 0 {
+            self.pieces.append({ kind: ai.EventKind.TEXT, text: r.text(), tool_id: "", tool_name: "" })
+        }
+        self.pieces.append({ kind: ai.EventKind.STOP, text: "", tool_id: "", tool_name: "" })
+    }
+
+    override fn next_event(var out : array<struct ai.Event>) var -> bool {
+        if self.pos >= self.pieces.len() {
+            return false
+        }
+        out[0] = self.pieces[self.pos]
+        self.pos = self.pos + 1
+        return true
+    }
+
+    override fn finish() -> ai.Reply {
+        return self.whole
+    }
+}

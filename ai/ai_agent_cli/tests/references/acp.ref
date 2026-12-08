@@ -1,0 +1,21 @@
+args: 2 live=yes skills=.agents/skills
+copy keeps the servers: koloq --read-only
+first: done [in the work folder with koloq koloq-mcp --read-only] steps=0 edited=
+  log started kqvm (ACP, cli-test-agent 0.2.0 / a new conversation
+session: session-1 running=yes
+allowed: done [Wrote a.md.] steps=1 edited=a.md
+  step 1 write_file edit a.md running
+  permission write_file for step 1
+  step 1 write_file edit a.md done
+refused: done [Left b.md alone.] steps=1 edited=
+  step 1 write_file edit b.md running
+  permission write_file for step 1
+  step 1 write_file edit b.md denied
+stopped: stopped [] steps=1 edited=c.md
+  step 1 write_file edit c.md running
+  permission write_file for step 1
+  step 1 write_file edit c.md stopped
+closed: running=no
+restarted: done [in the work folder with koloq koloq-mcp --read-only] steps=0 edited=
+  log started kqvm (ACP, cli-test-agent 0.2.0 / a new conversation
+session after the restart: session-1

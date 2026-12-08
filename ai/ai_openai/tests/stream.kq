@@ -1,0 +1,150 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_openai.OpenAIStream over recorded server-sent events, read in small pieces: reasoning,
+text, two tool calls whose arguments arrive in parts (by their index), the usage chunk
+with no choice, [DONE]; the whole reply put together; a stream that ends without [DONE]
+after its finish_reason; an error chunk; a stream cut before its end; a refusal; close.
+*/
+
+program stream
+
+import io
+import io.stream
+import ai
+import encoding.json
+import ai_openai
+
+class PieceReader extends io.stream.ReaderBase {
+    var data : string
+    var pos : int32
+    fn init(d : string) {
+        super.init()
+        self.data = d
+        self.pos = 0
+    }
+    override fn read(max : int32) var -> string {
+        if self.pos >= self.data.len() {
+            return ""
+        }
+        var n : int32 = 7
+        if n > max {
+            n = max
+        }
+        if self.pos + n > self.data.len() {
+            n = self.data.len() - self.pos
+        }
+        val s : string = self.data.substring(self.pos, self.pos + n)
+        self.pos = self.pos + n
+        return s
+    }
+}
+
+fn data(json : string) -> string {
+    return "data: " + json + "\n\n"
+}
+
+fn chunk(delta : string, finish : string) -> string {
+    var f : string = "null"
+    if finish.len() > 0 {
+        f = "\"" + finish + "\""
+    }
+    return data("{{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-test\",\"choices\":[{{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" + f + "}}]}}")
+}
+
+fn kind_name(k : enum ai.EventKind) -> string {
+    match (k) {
+        ai.EventKind.TEXT: return "TEXT"
+        ai.EventKind.THINKING: return "THINKING"
+        ai.EventKind.TOOL_CALL_START: return "TOOL_CALL_START"
+        ai.EventKind.TOOL_INPUT_DELTA: return "TOOL_INPUT_DELTA"
+        ai.EventKind.STOP: return "STOP"
+    }
+    return "?"
+}
+
+fn full() -> string {
+    var s : string = ""
+    s = s + chunk("{{\"role\":\"assistant\",\"content\":\"\"}}", "")
+    s = s + chunk("{{\"reasoning_content\":\"Need the weather.\"}}", "")
+    s = s + chunk("{{\"content\":\"Let me \"}}", "")
+    s = s + chunk("{{\"content\":\"look.\"}}", "")
+    s = s + chunk("{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"arguments\":\"\"}}}}]}}", "")
+    s = s + chunk("{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{{\\\"city\\\":\"}}}}]}}", "")
+    s = s + chunk("{{\"tool_calls\":[{{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{{\"name\":\"get_time\",\"arguments\":\"{{}}\"}}}}]}}", "")
+    s = s + chunk("{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"\\\"Lyon\\\"}}\"}}}}]}}", "")
+    s = s + ": keep-alive\n\n"
+    s = s + chunk("{{}}", "tool_calls")
+    s = s + data("{{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{{\"prompt_tokens\":25,\"completion_tokens\":12,\"total_tokens\":37}}}}")
+    s = s + data("[DONE]")
+    return s
+}
+
+fn show(var s : ai.Stream) {
+    for var e in s.events() {
+        var line : string = kind_name(e.kind)
+        if e.text.len() > 0 {
+            line = line + " [" + e.text + "]"
+        }
+        if e.tool_id.len() > 0 {
+            line = line + " id=" + e.tool_id
+        }
+        if e.tool_name.len() > 0 {
+            line = line + " name=" + e.tool_name
+        }
+        io.println("  " + line)
+    }
+}
+
+fn main() -> int32 {
+    io.println("== a whole stream")
+    var s : ai.Stream = ai_openai.OpenAIStream(PieceReader(full()))
+    show(s)
+    val r : ai.Reply = s.reply()
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    io.println("thinking: " + r.message().blocks()[0].text())
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+
+    io.println("== no [DONE] after the finish_reason")
+    var nd : ai.Stream = ai_openai.OpenAIStream(PieceReader(chunk("{{\"content\":\"hi\"}}", "") + chunk("{{}}", "stop")))
+    show(nd)
+    io.println("reply: [" + nd.reply().text() + "] end_turn={nd.reply().stop_reason() == ai.StopReason.END_TURN}")
+
+    io.println("== an error chunk")
+    var er : ai.Stream = ai_openai.OpenAIStream(PieceReader(chunk("{{\"content\":\"par\"}}", "") + data("{{\"error\":{{\"message\":\"The server had an error\",\"type\":\"server_error\"}}}}")))
+    try {
+        show(er)
+    } catch (e : ai.OverloadedException) {
+        io.println("  Overloaded: " + e.message)
+    }
+
+    io.println("== cut before its end")
+    var cut : ai.Stream = ai_openai.OpenAIStream(PieceReader(chunk("{{\"content\":\"half\"}}", "")))
+    try {
+        show(cut)
+    } catch (e : ai.OverloadedException) {
+        io.println("  Overloaded: " + e.message)
+    }
+    io.println("  kept: [" + cut.reply().text() + "]")
+
+    io.println("== a refusal")
+    var rf : ai.Stream = ai_openai.OpenAIStream(PieceReader(chunk("{{\"refusal\":\"I can't \"}}", "") + chunk("{{\"refusal\":\"help with that.\"}}", "") + chunk("{{}}", "stop") + data("[DONE]")))
+    try {
+        show(rf)
+    } catch (e : ai.RefusalException) {
+        io.println("  Refusal: " + e.message)
+    }
+
+    io.println("== close")
+    var cl : ai.Stream = ai_openai.OpenAIStream(PieceReader(full()))
+    var n : int32 = 0
+    for var t in cl.text() {
+        n = n + 1
+        cl.close()
+    }
+    io.println("  pieces before close: " + n.to_string())
+    return 0
+}

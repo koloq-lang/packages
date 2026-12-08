@@ -1,0 +1,113 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+The wire format of ai_openai, without a network: the request body (system, messages of
+every block kind -- a tool call's arguments as a JSON string, each tool result as a `tool`
+message, a reasoning block left out --, tools, the token limit under both names, the
+temperature, reasoning effort, a structured answer strict or not, streaming with its
+usage), the reply (reasoning, text, tool calls, invalid arguments, usage, stop reasons, a
+refusal), the error of each status, and a refusal's text.
+*/
+
+program wire
+
+import io
+import ai
+import ai.schema
+import encoding.json
+import ai_openai
+
+fn show(e : ai.LlmException) -> string {
+    try {
+        throw e
+    } catch (x : ai.RateLimitException) {
+        return "RateLimit(" + x.retry_after_ms.to_string() + " ms) " + x.message
+    } catch (x : ai.OverloadedException) {
+        return "Overloaded " + x.message
+    } catch (x : ai.AuthException) {
+        return "Auth " + x.message
+    } catch (x : ai.ContextLengthException) {
+        return "ContextLength " + x.message
+    } catch (x : ai.LlmException) {
+        return "Llm " + x.message
+    }
+    return "?"
+}
+
+fn main() -> int32 {
+    // A conversation with every kind of block.
+    var chat : ai.Chat = ai.Chat(system="Be brief.")
+    chat.user("Weather in Lyon and Paris?")
+    var lyon : encoding.json.JsonValue = encoding.json.json_object()
+    lyon.set("city", encoding.json.json_string("Lyon"))
+    var paris : encoding.json.JsonValue = encoding.json.json_object()
+    paris.set("city", encoding.json.json_string("Paris"))
+    chat.add(ai.Message(ai.Role.ASSISTANT, [
+        ai.Block.of_thinking("not sent"),
+        ai.Block.of_text("Checking."),
+        ai.Block.of_call(ai.ToolCall("call_1", "get_weather", lyon)),
+        ai.Block.of_call(ai.ToolCall("call_2", "get_weather", paris))]))
+    var ok : ai.ToolResult = ai.ToolResult.text("18 C")
+    ok.set_call_id("call_1")
+    var bad : ai.ToolResult = ai.ToolResult.error("no such city")
+    bad.set_call_id("call_2")
+    chat.tool_results([ok, bad])
+
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(ai.ToolBase("get_weather", "Current weather of a city.", ai.schema.object().field("city", ai.schema.text())))
+    io.println(encoding.json.stringify(ai_openai.request_body("gpt-test", chat, tools, [], ai.settings(), false, ai_openai.Options())))
+
+    // A compatible server: max_tokens; a temperature; reasoning effort; streaming with usage.
+    var warm : struct ai.Settings = { max_tokens: 256, temperature: 0.5 }
+    var plain : ai.Chat = ai.Chat()
+    plain.user("Hi.")
+    io.println(encoding.json.stringify(ai_openai.request_body("local", plain, ai.Toolbox(), [], warm, true, ai_openai.Options("max_tokens", "low", true))))
+    io.println(encoding.json.stringify(ai_openai.request_body("local", plain, ai.Toolbox(), [], warm, true, ai_openai.Options("max_tokens", "", false))))
+
+    // A structured answer: strict when every property is required, not otherwise.
+    var shape : ai.schema.Schema = ai.schema.object()
+        .field("title", ai.schema.text())
+        .field("tags", ai.schema.list(ai.schema.object().field("name", ai.schema.text())))
+    io.println(encoding.json.stringify(ai_openai.request_body("gpt-test", plain, ai.Toolbox(), [shape], ai.settings(), false, ai_openai.Options())["response_format"]))
+    var loose : ai.schema.Schema = ai.schema.object().field("title", ai.schema.text()).optional("note", ai.schema.text())
+    io.println("strict with an optional field: {ai_openai.request_body(\"gpt-test\", plain, ai.Toolbox(), [loose], ai.settings(), false, ai_openai.Options())[\"response_format\"][\"json_schema\"][\"strict\"].as_bool()}")
+
+    // A reply: reasoning, text, two tool calls (one with arguments that are not JSON).
+    val doc : encoding.json.JsonValue = encoding.json.parse("{{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"model\":\"gpt-test\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"Let me look.\",\"reasoning_content\":\"Need the weather.\",\"tool_calls\":[{{\"id\":\"call_7\",\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"arguments\":\"{{\\\"city\\\":\\\"Paris\\\"}}\"}}}},{{\"id\":\"call_8\",\"type\":\"function\",\"function\":{{\"name\":\"get_weather\",\"arguments\":\"{{\\\"city\\\":\"}}}}]}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":42,\"completion_tokens\":17,\"total_tokens\":59}}}}")
+    val r : ai.Reply = ai_openai.parse_reply(doc)
+    io.println("reply: [" + r.text() + "] blocks=" + r.message().blocks().len().to_string() + " usage={r.usage().input_tokens}/{r.usage().output_tokens} tool_use={r.stop_reason() == ai.StopReason.TOOL_USE}")
+    io.println("thinking: " + r.message().blocks()[0].text())
+    for var c in r.tool_calls() {
+        io.println("call " + c.id() + " " + c.name() + " " + encoding.json.stringify(c.args()))
+    }
+    io.println("raw model: " + r.raw()["model"].as_string())
+    val empty : ai.Reply = ai_openai.parse_reply(encoding.json.parse("{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null}},\"finish_reason\":\"length\"}}]}}"))
+    io.println("no content: [" + empty.text() + "] max_tokens={empty.stop_reason() == ai.StopReason.MAX_TOKENS} usage={empty.usage().input_tokens}")
+    val refused : ai.Reply = ai_openai.parse_reply(encoding.json.parse("{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":null,\"refusal\":\"I can't help with that.\"}},\"finish_reason\":\"stop\"}}]}}"))
+    io.println("refusal: {refused.stop_reason() == ai.StopReason.REFUSAL} " + ai_openai.refusal_text(refused.raw()))
+    io.println(ai_openai.refusal_text(encoding.json.parse("{{\"choices\":[{{\"message\":{{}},\"finish_reason\":\"content_filter\"}}]}}")))
+    try {
+        _ = ai_openai.parse_reply(encoding.json.parse("{{\"object\":\"error\"}}"))
+    } catch (e : ai.LlmException) {
+        io.println("not a completion: " + e.message)
+    }
+
+    val names : array<string> = ["stop", "length", "tool_calls", "function_call", "content_filter", "other"]
+    var marks : array<string> = []
+    for var n in names {
+        var s : enum ai.StopReason = ai_openai.stop_reason(n)
+        marks.append(n + "=" + (s == ai.StopReason.OTHER ? "OTHER" : "known"))
+    }
+    io.println(marks.join(" "))
+
+    // Errors.
+    io.println(show(ai_openai.error_for(429, "1500ms", "{{\"error\":{{\"message\":\"Rate limit reached\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}}}}")))
+    io.println(show(ai_openai.error_for(429, "", "{{\"error\":{{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}}}")))
+    io.println(show(ai_openai.error_for(503, "2", "not json")))
+    io.println(show(ai_openai.error_for(401, "", "{{\"error\":{{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}}}")))
+    io.println(show(ai_openai.error_for(400, "", "{{\"error\":{{\"message\":\"This model's maximum context length is 128000 tokens\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}}}")))
+    io.println(show(ai_openai.error_for(400, "", "{{\"error\":\"model 'nope' not found\"}}")))
+    io.println(show(ai_openai.error_for(404, "", "{{\"message\":\"no such route\"}}")))
+    return 0
+}

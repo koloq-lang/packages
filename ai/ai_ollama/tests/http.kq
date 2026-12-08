@@ -1,0 +1,251 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_ollama.Ollama over HTTP, against a fake Ollama in an actor of the same program
+(127.0.0.1, port KQ_TEST_PORT or 47633): what it sends (no key, a key), a reply, the tool
+loop (the result named by its tool), a stream of JSON lines, a 500 retried, a model that
+is not there, and nothing listening. The fake Ollama stops on GET /quit (see FakeApi).
+*/
+
+program http
+
+import io
+import env
+import time
+import encoding.json
+import text
+import net
+import net.addr
+import net.url
+import net.http
+import ai
+import ai.schema
+import ai_ollama
+
+var busy_hits : int32 = 0
+var tool_turns : int32 = 0
+
+fn reply_json(text : string) -> string {
+    var m : encoding.json.JsonValue = encoding.json.json_object()
+    m.set("role", encoding.json.json_string("assistant"))
+    m.set("content", encoding.json.json_string(text))
+    return "{{\"model\":\"m\",\"message\":" + encoding.json.stringify(m) + ",\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":3}}"
+}
+
+class Answer {
+    val status : int32
+    val content_type : string
+    val body : string
+    fn init(status : int32, body : string, content_type : string) {
+        self.status = status
+        self.body = body
+        self.content_type = content_type
+    }
+}
+
+fn api(h : map<string, string>, text : string) -> Answer {
+    val body : encoding.json.JsonValue = encoding.json.parse(text)
+    val model : string = body["model"].as_string()
+    if model == "ok" {
+        val seen : string = "authorization=[" + h["authorization"] + "] stream=" + (body["stream"].as_bool() ? "true" : "false") + " num_predict=" + body["options"]["num_predict"].as_int().to_string() + " system=" + body["messages"][0]["content"].as_string()
+        return Answer(200, reply_json(seen), "application/json")
+    }
+    if model == "tools" {
+        global.tool_turns = global.tool_turns + 1
+        if global.tool_turns == 1 {
+            return Answer(200, "{{\"model\":\"tools\",\"message\":{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"add\",\"arguments\":{{\"a\":2,\"b\":3}}}}}}]}},\"done\":true,\"done_reason\":\"stop\"}}", "application/json")
+        }
+        // The second call must carry the tool's result, named by its tool.
+        val msgs : encoding.json.JsonValue = body["messages"]
+        val last : encoding.json.JsonValue = msgs[msgs.len() - 1]
+        return Answer(200, reply_json("the sum is " + last["content"].as_string() + " (" + last["role"].as_string() + " " + last["tool_name"].as_string() + ")"), "application/json")
+    }
+    if model == "busy" {
+        global.busy_hits = global.busy_hits + 1
+        if global.busy_hits == 1 {
+            return Answer(500, "{{\"error\":\"llama runner process has terminated\"}}", "application/json")
+        }
+        val hits : int32 = global.busy_hits
+        return Answer(200, reply_json("after " + hits.to_string() + " requests"), "application/json")
+    }
+    if model == "stream" {
+        var s : string = "{{\"model\":\"stream\",\"message\":{{\"role\":\"assistant\",\"content\":\"streamed \"}},\"done\":false}}\n"
+        s = s + "{{\"model\":\"stream\",\"message\":{{\"role\":\"assistant\",\"content\":\"lines\"}},\"done\":false}}\n"
+        s = s + "{{\"model\":\"stream\",\"message\":{{\"role\":\"assistant\",\"content\":\"\"}},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":4,\"eval_count\":2}}\n"
+        return Answer(200, s, "application/x-ndjson")
+    }
+    return Answer(404, "{{\"error\":\"model \\\"" + model + "\\\" not found, try pulling it first\"}}", "application/json")
+}
+
+fn find_end(raw : array<uint8>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < raw.len() {
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// One request on the connection, answered; `false` for GET /quit.
+fn serve_one(stream : net.TcpStream) -> bool {
+    var raw : array<uint8> = []
+    var end : int32 = -1
+    while end < 0 {
+        var piece : array<uint8> = stream.read(4096)
+        if piece.len() == 0 {
+            return true
+        }
+        raw.extend(piece)
+        end = find_end(raw)
+    }
+    val lines : array<string> = raw[0:end].from_utf8().split("\r\n")
+    val target : array<string> = lines[0].split(" ")
+    var h : map<string, string> = {}
+    var i : int32 = 1
+    while i < lines.len() {
+        val colon : int32 = lines[i].find(":")
+        if colon > 0 {
+            h[lines[i].substring(0, colon).lower()] = lines[i].substring(colon + 1, lines[i].len()).trim()
+        }
+        i = i + 1
+    }
+    var length : int32 = 0
+    if "content-length" in h {
+        length = h["content-length"].parse_int32()
+    }
+    var body : array<uint8> = raw[end + 4:raw.len()]
+    while body.len() < length {
+        var more : array<uint8> = stream.read(4096)
+        if more.len() == 0 {
+            break
+        }
+        body.extend(more)
+    }
+    if not ("authorization" in h) {
+        h["authorization"] = ""
+    }
+    var a : Answer = Answer(200, "Ollama is running", "text/plain")
+    val path : string = target[1]
+    if path == "/quit" {
+        _ = stream.write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode_utf8())
+        return false
+    }
+    if path == "/api/chat" {
+        a = api(h, body.from_utf8())
+    }
+    val payload : array<uint8> = a.body.encode_utf8()
+    val head : string = "HTTP/1.1 " + a.status.to_string() + " X\r\ncontent-type: " + a.content_type + "\r\ncontent-length: " + payload.len().to_string() + "\r\nconnection: close\r\n"
+    var out : array<uint8> = (head + "\r\n").encode_utf8()
+    out.extend(payload)
+    _ = stream.write(out)
+    return true
+}
+
+// A server of one connection at a time, until GET /quit: an actor blocked in accept
+// keeps the process alive, so it must leave its loop for the program to end.
+actor class FakeApi extends Actor {
+    fn serve(port : int32) {
+        var listener : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:" + port.to_string()))
+        var going : bool = true
+        while going {
+            var stream : net.TcpStream = listener.accept()
+            try {
+                going = serve_one(stream)
+            } catch {
+                going = true
+            }
+            stream.close()
+        }
+        listener.close()
+    }
+}
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.", ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args["a"].as_int() + args["b"].as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+fn ollama(model : string, base : string) -> ai_ollama.Ollama {
+    var o : ai_ollama.Ollama = ai_ollama.Ollama(model)
+    o.set_base_url(base)
+    o.set_timeout_seconds(10)
+    return o
+}
+
+fn main() -> int32 {
+    val port : int32 = cast<int32>(env.get_int("KQ_TEST_PORT", 47633))
+    val base : string = "http://127.0.0.1:" + port.to_string()
+    var server = spawn<FakeApi>()
+    server.serve(port)
+
+    // Wait for the server.
+    var ready : bool = false
+    var tries : int32 = 0
+    while not ready and tries < 100 {
+        try {
+            var c : net.http.Client = net.http.Client()
+            ready = c.get(net.url.parse(base + "/")).status() == 200
+        } catch {
+            time.sleep(time.Duration.from_millis(50))
+        }
+        tries = tries + 1
+    }
+    if not ready {
+        io.println("the fake Ollama did not start")
+        return 1
+    }
+
+    var chat : ai.Chat = ai.Chat(system="Be brief.")
+    chat.user("Hello")
+
+    var ok : ai.Model = ollama("ok", base)
+    var r : ai.Reply = ok.complete(chat)
+    io.println("ok: " + r.text() + " usage={r.usage().input_tokens}/{r.usage().output_tokens}")
+    var keyed : ai_ollama.Ollama = ollama("ok", base)
+    keyed.set_api_key("cloud-key")
+    var km : ai.Model = keyed
+    io.println("key: " + km.complete(chat).text())
+
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(AddTool())
+    var tchat : ai.Chat = ai.Chat()
+    tchat.user("2 + 3?")
+    var tm : ai.Model = ollama("tools", base)
+    io.println("tools: " + ai.run_tools(tm, tchat, tools).text() + ", messages " + tchat.messages().len().to_string())
+
+    var sm : ai.Model = ollama("stream", base)
+    var s : ai.Stream = sm.stream(chat)
+    var pieces : array<string> = []
+    for var t in s.text() {
+        pieces.append(t)
+    }
+    io.println("stream: " + pieces.join("|") + " -> " + s.reply().text() + " usage={s.reply().usage().input_tokens}/{s.reply().usage().output_tokens}")
+
+    var bm : ai.Model = ollama("busy", base)
+    io.println("busy: " + bm.complete(chat).text())
+
+    var nm : ai.Model = ollama("nope", base)
+    try {
+        _ = nm.complete(chat)
+    } catch (e : ai.LlmException) {
+        io.println("missing: " + e.message)
+    }
+
+    var gone : ai.Model = ollama("ok", "http://127.0.0.1:9")
+    try {
+        _ = gone.complete(chat)
+    } catch (e : ai.LlmException) {
+        io.println("unreachable: " + e.message)
+    }
+    var q : net.http.Client = net.http.Client()
+    _ = q.get(net.url.parse(base + "/quit"))
+    return 0
+}

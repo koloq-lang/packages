@@ -1,0 +1,293 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_anthropic.Claude over HTTP, against a fake Messages API in an actor of the same
+program (127.0.0.1, port KQ_TEST_PORT or 47613): the headers it sends, a reply, the
+tool loop, a stream, a 429 retried after retry-after, and the errors that are not
+retried (401) or no longer (529 once the retries are spent). The fake API stops on GET
+/quit (see FakeApi).
+*/
+
+program http
+
+import io
+import env
+import time
+import encoding.json
+import text
+import net
+import net.addr
+import net.url
+import net.http
+import ai
+import ai.schema
+import ai_anthropic
+
+var retry_hits : int32 = 0
+var tool_turns : int32 = 0
+
+fn reply_json(text : string, stop : string) -> string {
+    var t : encoding.json.JsonValue = encoding.json.json_object()
+    t.set("type", encoding.json.json_string("text"))
+    t.set("text", encoding.json.json_string(text))
+    var content : encoding.json.JsonValue = encoding.json.json_array()
+    content.push(t)
+    return "{{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":" + encoding.json.stringify(content) + ",\"stop_reason\":\"" + stop + "\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}"
+}
+
+class Answer {
+    val status : int32
+    val content_type : string
+    val body : string
+    var retry_after : string
+    fn init(status : int32, body : string, content_type : string) {
+        self.status = status
+        self.body = body
+        self.content_type = content_type
+        self.retry_after = ""
+    }
+}
+
+fn error_body(kind : string, message : string) -> string {
+    return "{{\"type\":\"error\",\"error\":{{\"type\":\"" + kind + "\",\"message\":\"" + message + "\"}}}}"
+}
+
+fn ev(name : string, data : string) -> string {
+    return "event: " + name + "\ndata: " + data + "\n\n"
+}
+
+fn api(h : map<string, string>, text : string) -> Answer {
+    val body : encoding.json.JsonValue = encoding.json.parse(text)
+    val model : string = body["model"].as_string()
+    if model == "ok" {
+        val seen : string = "version=" + h["anthropic-version"] + " key=" + h["x-api-key"] + " beta=[" + h["anthropic-beta"] + "] max_tokens=" + body["max_tokens"].as_int().to_string() + " system=" + body["system"].as_string()
+        return Answer(200, reply_json(seen, "end_turn"), "application/json")
+    }
+    if model == "tools" {
+        global.tool_turns = global.tool_turns + 1
+        if global.tool_turns == 1 {
+            return Answer(200, "{{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"add\",\"input\":{{\"a\":2,\"b\":3}}}}],\"stop_reason\":\"tool_use\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}", "application/json")
+        }
+        // The second call must carry the tool's result.
+        val last : encoding.json.JsonValue = body["messages"][body["messages"].len() - 1]
+        val result : encoding.json.JsonValue = last["content"][0]
+        return Answer(200, reply_json("the sum is " + result["content"].as_string() + " (" + result["tool_use_id"].as_string() + ")", "end_turn"), "application/json")
+    }
+    if model == "retry" {
+        global.retry_hits = global.retry_hits + 1
+        if global.retry_hits == 1 {
+            var a : Answer = Answer(429, error_body("rate_limit_error", "slow down"), "application/json")
+            a.retry_after = "1"
+            return a
+        }
+        val hits : int32 = global.retry_hits
+        return Answer(200, reply_json("after " + hits.to_string() + " requests", "end_turn"), "application/json")
+    }
+    if model == "auth" {
+        return Answer(401, error_body("authentication_error", "invalid x-api-key"), "application/json")
+    }
+    if model == "busy" {
+        return Answer(529, error_body("overloaded_error", "Overloaded"), "application/json")
+    }
+    if model == "stream" {
+        val streamed : bool = body["stream"].as_bool()
+        var s : string = ev("message_start", "{{\"type\":\"message_start\",\"message\":{{\"id\":\"m\",\"usage\":{{\"input_tokens\":4,\"output_tokens\":1}}}}}}")
+        s = s + ev("content_block_start", "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}")
+        s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"streamed \"}}}}")
+        s = s + ev("content_block_delta", "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"stream={streamed}\"}}}}")
+        s = s + ev("content_block_stop", "{{\"type\":\"content_block_stop\",\"index\":0}}")
+        s = s + ev("message_delta", "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":2}}}}")
+        s = s + ev("message_stop", "{{\"type\":\"message_stop\"}}")
+        return Answer(200, s, "text/event-stream")
+    }
+    return Answer(400, error_body("invalid_request_error", "unknown test model " + model), "application/json")
+}
+
+fn find_end(raw : array<uint8>) -> int32 {
+    var i : int32 = 0
+    while i + 3 < raw.len() {
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// One request on the connection, answered; `false` for GET /quit.
+fn serve_one(stream : net.TcpStream) -> bool {
+    var raw : array<uint8> = []
+    var end : int32 = -1
+    while end < 0 {
+        var piece : array<uint8> = stream.read(4096)
+        if piece.len() == 0 {
+            return true
+        }
+        raw.extend(piece)
+        end = find_end(raw)
+    }
+    val lines : array<string> = raw[0:end].from_utf8().split("\r\n")
+    val target : array<string> = lines[0].split(" ")
+    var h : map<string, string> = {}
+    var i : int32 = 1
+    while i < lines.len() {
+        val colon : int32 = lines[i].find(":")
+        if colon > 0 {
+            h[lines[i].substring(0, colon).lower()] = lines[i].substring(colon + 1, lines[i].len()).trim()
+        }
+        i = i + 1
+    }
+    var length : int32 = 0
+    if "content-length" in h {
+        length = h["content-length"].parse_int32()
+    }
+    var body : array<uint8> = raw[end + 4:raw.len()]
+    while body.len() < length {
+        var more : array<uint8> = stream.read(4096)
+        if more.len() == 0 {
+            break
+        }
+        body.extend(more)
+    }
+    for var k in ["anthropic-version", "x-api-key", "anthropic-beta"] {
+        if not (k in h) {
+            h[k] = ""
+        }
+    }
+    var a : Answer = Answer(200, "ok", "text/plain")
+    val path : string = target[1]
+    if path == "/quit" {
+        _ = stream.write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".encode_utf8())
+        return false
+    }
+    if path == "/v1/messages" {
+        a = api(h, body.from_utf8())
+    }
+    val payload : array<uint8> = a.body.encode_utf8()
+    var head : string = "HTTP/1.1 " + a.status.to_string() + " X\r\ncontent-type: " + a.content_type + "\r\ncontent-length: " + payload.len().to_string() + "\r\nconnection: close\r\n"
+    if a.retry_after.len() > 0 {
+        head = head + "retry-after: " + a.retry_after + "\r\n"
+    }
+    var out : array<uint8> = (head + "\r\n").encode_utf8()
+    out.extend(payload)
+    _ = stream.write(out)
+    return true
+}
+
+// A server of one connection at a time, until GET /quit: an actor blocked in accept
+// keeps the process alive (a VM issue), so it must leave its loop for the program to end.
+actor class FakeApi extends Actor {
+    fn serve(port : int32) {
+        var listener : net.TcpListener = net.TcpListener.bind(net.parse_addr("127.0.0.1:" + port.to_string()))
+        var going : bool = true
+        while going {
+            var stream : net.TcpStream = listener.accept()
+            try {
+                going = serve_one(stream)
+            } catch {
+                going = true
+            }
+            stream.close()
+        }
+        listener.close()
+    }
+}
+
+class AddTool extends ai.ToolBase {
+    fn init() {
+        super.init("add", "Adds two integers.", ai.schema.object().field("a", ai.schema.integer()).field("b", ai.schema.integer()))
+    }
+    override fn call(args : encoding.json.JsonValue) var -> ai.ToolResult {
+        val sum : int64 = args["a"].as_int() + args["b"].as_int()
+        return ai.ToolResult.text(sum.to_string())
+    }
+}
+
+fn claude(model : string, base : string) -> ai_anthropic.Claude {
+    var c : ai_anthropic.Claude = ai_anthropic.Claude("test-key", model=model)
+    c.set_base_url(base)
+    c.set_fallbacks(model == "ok")
+    c.set_timeout_seconds(10)
+    return c
+}
+
+fn main() -> int32 {
+    val port : int32 = cast<int32>(env.get_int("KQ_TEST_PORT", 47613))
+    val base : string = "http://127.0.0.1:" + port.to_string()
+    var server = spawn<FakeApi>()
+    server.serve(port)
+
+    // Wait for the server.
+    var ready : bool = false
+    var tries : int32 = 0
+    while not ready and tries < 100 {
+        try {
+            var c : net.http.Client = net.http.Client()
+            ready = c.get(net.url.parse(base + "/health")).status() == 200
+        } catch {
+            time.sleep(time.Duration.from_millis(50))
+        }
+        tries = tries + 1
+    }
+    if not ready {
+        io.println("the fake API did not start")
+        return 1
+    }
+
+    var chat : ai.Chat = ai.Chat(system="Be brief.")
+    chat.user("Hello")
+
+    var ok : ai.Model = claude("ok", base)
+    var r : ai.Reply = ok.complete(chat)
+    io.println("ok: " + r.text() + " usage={r.usage().input_tokens}/{r.usage().output_tokens}")
+
+    var tools : ai.Toolbox = ai.Toolbox()
+    tools.add(AddTool())
+    var tchat : ai.Chat = ai.Chat()
+    tchat.user("2 + 3?")
+    var tm : ai.Model = claude("tools", base)
+    io.println("tools: " + ai.run_tools(tm, tchat, tools).text() + ", messages " + tchat.messages().len().to_string())
+
+    var sm : ai.Model = claude("stream", base)
+    var s : ai.Stream = sm.stream(chat)
+    var pieces : array<string> = []
+    for var t in s.text() {
+        pieces.append(t)
+    }
+    io.println("stream: " + pieces.join("|") + " -> " + s.reply().text() + " usage={s.reply().usage().input_tokens}/{s.reply().usage().output_tokens}")
+
+    var rm : ai.Model = claude("retry", base)
+    io.println("retry: " + rm.complete(chat).text())
+
+    var am : ai.Model = claude("auth", base)
+    try {
+        _ = am.complete(chat)
+    } catch (e : ai.AuthException) {
+        io.println("auth: " + e.message)
+    }
+
+    var busy : ai_anthropic.Claude = claude("busy", base)
+    busy.set_max_retries(0)
+    var bm : ai.Model = busy
+    try {
+        _ = bm.complete(chat)
+    } catch (e : ai.OverloadedException) {
+        io.println("busy: " + e.message)
+    }
+    try {
+        _ = bm.stream(chat)
+    } catch (e : ai.OverloadedException) {
+        io.println("busy stream: " + e.message)
+    }
+    // Nothing listening: an ai.LlmException, not net.http's.
+    var gone : ai.Model = claude("ok", "http://127.0.0.1:9")
+    try {
+        _ = gone.complete(chat)
+    } catch (e : ai.LlmException) {
+        io.println("unreachable: " + e.message)
+    }
+    var q : net.http.Client = net.http.Client()
+    _ = q.get(net.url.parse(base + "/quit"))
+    return 0
+}

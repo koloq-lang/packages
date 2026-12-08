@@ -1,0 +1,7 @@
+ok: authorization=[] stream=false num_predict=4096 system=Be brief. usage=5/3
+key: authorization=[Bearer cloud-key] stream=false num_predict=4096 system=Be brief.
+tools: the sum is 5 (tool add), messages 4
+stream: streamed |lines -> streamed lines usage=4/2
+busy: after 2 requests
+missing: ollama 404: model "nope" not found, try pulling it first -- `ollama pull nope`
+unreachable: ollama: cannot reach http://127.0.0.1:9 -- is Ollama running (`ollama serve`)?

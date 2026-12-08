@@ -1,0 +1,13 @@
+[package]
+name = "ai_openai"
+version = "0.1.0"
+edition = 1
+language = "kq"
+description = "The OpenAI provider of the `ai` module: the Chat Completions API, OpenAI's and every compatible server's"
+license = "MIT OR Apache-2.0"
+targets = [
+    "kqs",
+]
+
+[resolution]
+allow_global_libs = false

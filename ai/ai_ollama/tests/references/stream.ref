@@ -1,0 +1,20 @@
+== a whole stream
+  THINKING [Need ]
+  THINKING [the weather.]
+  TEXT [Let me ]
+  TEXT [look.]
+  TOOL_CALL_START id=call_0 name=get_weather
+  TOOL_INPUT_DELTA [{"city":"Lyon"}] id=call_0
+  STOP
+reply: [Let me look.] blocks=3 usage=25/12 tool_use=true
+thinking: Need the weather.
+call call_0 get_weather {"city":"Lyon"}
+== an error line
+  TEXT [par]
+  Llm: ollama: an error was encountered while running the model
+== cut before its last line
+  TEXT [half]
+  Overloaded: ollama: the stream ended before its last line
+  kept: [half]
+== close
+  pieces before close: 1

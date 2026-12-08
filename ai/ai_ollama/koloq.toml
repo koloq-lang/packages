@@ -1,0 +1,13 @@
+[package]
+name = "ai_ollama"
+version = "0.1.0"
+edition = 1
+language = "kq"
+description = "The Ollama provider of the `ai` module: local models through Ollama's own API"
+license = "MIT OR Apache-2.0"
+targets = [
+    "kqs",
+]
+
+[resolution]
+allow_global_libs = false

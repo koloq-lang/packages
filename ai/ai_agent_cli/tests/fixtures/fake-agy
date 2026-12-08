@@ -1,0 +1,71 @@
+#!/bin/sh
+# Copyright (c) 2026 Koloq contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Stand-in for `agy --print= --input-format stream-json --output-format stream-json`:
+# one result event per stdin line, numbered, so a test can tell whether every
+# turn reached the same process. A prompt containing DENY gets the events of a
+# run_command refused for lack of permission; WHOAMI answers with the process
+# arguments and whether a hub briefing came with the prompt; WHERE with its
+# working directory and whether the task's workspace note came with it;
+# CANCEL gets a command refused while it was asked with a file read, which
+# cancels both: the refusal only shows in denied_actions; the turn after a
+# permission was granted ends with the submit line; SUBMITME ends its answer with the line that submits a task for review; TOOLS
+# reads a file and runs a command; SLOW starts a command that takes a long time; FAIL gets a result with status ERROR.
+# The conversation id is the one resumed with --conversation, else conv-fake-<pid>.
+conv="conv-fake-$$"
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--conversation" ]; then conv="$a"; fi
+    prev="$a"
+done
+n=0
+while IFS= read -r line; do
+    n=$((n + 1))
+    case "$line" in
+    *FAIL*)
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","response":"","error":"authentication failed or timed out","finished_reason":"error"}}\n' "$conv"
+        ;;
+    *DENY*)
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"ERROR","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"},"error":{"type":"TOOL_ERROR","message":"permission check failed for unsandboxed \\"ls -la\\": user denied permission"}}}}\n' "$conv"
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"RunCommand"}]}}\n' "$conv"
+        ;;
+    *"granted permission"*)
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"Done.\\nSUBMIT FOR REVIEW: fake work after a permission"}}\n' "$conv"
+        ;;
+    *CANCEL*)
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status && ls"}}}}\n' "$conv"
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/tmp/notes.md"}}}}\n' "$conv"
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"CANCELED","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status && ls"}}}}\n' "$conv"
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"CANCELED","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/tmp/notes.md"}}}}\n' "$conv"
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"RunCommand"}]}}\n' "$conv"
+        ;;
+    *SLOW*)
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sleep 20"}}}}\n' "$conv"
+        sleep 20
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"slow done"}}\n' "$conv"
+        ;;
+    *TOOLS*)
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"%s/README.md"}}}}\n' "$conv" "$(pwd -P)"
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"%s/README.md"}}}}\n' "$conv" "$(pwd -P)"
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}\n' "$conv"
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"tools done"}}\n' "$conv"
+        ;;
+    *WHOAMI*)
+        briefed="no"
+        case "$line" in *"[hub briefing]"*) briefed="yes" ;; esac
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"turn %d of pid %d | briefed: %s | args: %s"}}\n' "$conv" "$n" "$$" "$briefed" "$*"
+        ;;
+    *SUBMITME*)
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"Done.\\nSUBMIT FOR REVIEW: fake work, see notes.txt"}}\n' "$conv"
+        ;;
+    *WHERE*)
+        noted="no"
+        case "$line" in *"## Your workspace"*) noted="yes" ;; esac
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"cwd %s | workspace note: %s"}}\n' "$conv" "$(pwd -P)" "$noted"
+        ;;
+    *)
+        printf '{"event":"step_update","step_update":{"state":"DONE"}}\n'
+        printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"turn %d of pid %d: réglé"}}\n' "$conv" "$n" "$$"
+        ;;
+    esac
+done

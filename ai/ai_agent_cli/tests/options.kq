@@ -1,0 +1,101 @@
+// Copyright (c) 2026 Koloq contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/*
+ai_agent_cli without a process: the command lines of both dialects (a bot, the system
+agent of a hub, an Antigravity session), the dialect of a command, versions, the rules of
+denied calls and their words, the Antigravity settings file, the classification of steps.
+*/
+
+program options
+
+import io
+import fs
+import io.file
+import os
+import encoding.json
+import ai_agent_cli
+
+fn main() -> int32 {
+    // A hub's bot on Claude: MCP, live permissions, auto mode, the clone guard, the web refused.
+    var bot : ai_agent_cli.Options = ai_agent_cli.Options("claude")
+    bot.add_dirs = ["/state/conversations/c1"]
+    bot.extra_args = ["--model", "sonnet"]
+    bot.mcp_configs = ["/state/conversations/c1/mcp.json"]
+    bot.permission_prompt_tool = "mcp__hub__approve_tool"
+    bot.permission_mode = "auto"
+    bot.disallowed = ["WebSearch,WebFetch", "Bash(git push --no-verify*)"]
+    bot.append_system_prompt = "Do not use the web."
+    bot.allowed = ["Bash(make test)", "mcp__hub"]
+    bot.set_env("MCP_TOOL_TIMEOUT", "960000")
+    io.println("bot: " + bot.args("sess-1").join(" | "))
+    io.println("live: {bot.live_permissions()}, env: " + bot.env_names.join(",") + "=" + bot.env_values.join(","))
+
+    // The profile already says --permission-mode and --append-system-prompt: not repeated.
+    var own : ai_agent_cli.Options = bot.copy()
+    own.extra_args = ["--permission-mode", "plan", "--append-system-prompt", "mine"]
+    io.println("own flags: " + own.args("").join(" | "))
+    io.println("the copy is apart: " + bot.extra_args.join(" "))
+
+    // A hub's system agent.
+    var system : ai_agent_cli.Options = ai_agent_cli.Options("claude")
+    system.mcp_configs = ["/state/mcp.json"]
+    system.strict_mcp = true
+    system.set_tools("")
+    system.append_system_prompt = "You are the hub."
+    system.allowed = ["mcp__hub"]
+    io.println("system: " + system.args("").join(" | "))
+
+    // Antigravity: the Claude-only options are left out.
+    var agy : ai_agent_cli.Options = bot.copy()
+    agy.command = "agy"
+    agy.dialect = ai_agent_cli.dialect_of("agy")
+    io.println("agy: " + agy.args("conv-9").join(" | ") + " live={agy.live_permissions()}")
+
+    for var c in ["claude", "/usr/bin/claude", "agy", "/home/x/.gemini/bin/gemini", "antigravity-cli", "my-claude-wrapper"] {
+        val d : enum ai_agent_cli.Dialect = ai_agent_cli.dialect_of(c)
+        io.println("dialect of " + c + ": " + (d == ai_agent_cli.Dialect.CLAUDE ? "CLAUDE" : "ANTIGRAVITY") + ", skills in " + ai_agent_cli.skills_subdir(d))
+    }
+    io.println("versions: {ai_agent_cli.version_greater(\"2.1.314-linux-x64\", \"2.1.311\")} {ai_agent_cli.version_greater(\"2.1.9\", \"2.1.10\")} {ai_agent_cli.version_greater(\"2.1\", \"2.1.0\")}")
+    io.println("a path is kept: " + ai_agent_cli.find_binary("/opt/x/claude"))
+
+    // Rules.
+    io.println(ai_agent_cli.claude_rule_for("Bash", encoding.json.parse("{{\"command\":\"ls -la\"}}")))
+    io.println(ai_agent_cli.claude_rule_for("Edit", encoding.json.parse("{{\"file_path\":\"/src/a.txt\"}}")))
+    io.println(ai_agent_cli.claude_rule_for("NotebookEdit", encoding.json.parse("{{\"notebook_path\":\"/n.ipynb\"}}")))
+    io.println(ai_agent_cli.claude_rule_for("WebFetch", encoding.json.parse("{{\"url\":\"https://x\"}}")))
+    io.println("[" + ai_agent_cli.claude_rule_for("Bash", encoding.json.json_object()) + "]")
+    io.println(ai_agent_cli.antigravity_rule_for("run_command", encoding.json.parse("{{\"CommandLine\":\"ls -la\"}}")))
+    io.println(ai_agent_cli.antigravity_rule_for("view_file", encoding.json.parse("{{\"AbsolutePath\":\"/a.md\"}}")))
+    io.println(ai_agent_cli.antigravity_rule_for("write_to_file", encoding.json.parse("{{\"TargetFile\":\"/b.md\"}}")))
+    io.println("[" + ai_agent_cli.antigravity_rule_for("search_web", encoding.json.json_object()) + "]")
+    for var r in ["Bash(ls -la)", "command(make)", "read_file(/a.md)", "Edit(//src/a.txt)", "write_file(/b.md)", "WebFetch"] {
+        io.println(r + " -> " + ai_agent_cli.describe_rule(r))
+    }
+
+    // The Antigravity settings file: rules added, then taken back; other settings kept.
+    val dir : string = "target/test-settings"
+    fs.mkdir_all(dir)
+    val path : string = dir + "/settings.json"
+    if fs.exists(path) {
+        fs.remove(path)
+    }
+    io.println("granted: " + ai_agent_cli.antigravity_grant(path, ["command(ls)", "read_file(/a)"]).join(","))
+    io.println("again: [" + ai_agent_cli.antigravity_grant(path, ["command(ls)"]).join(",") + "]")
+    ai_agent_cli.antigravity_revoke(path, ["command(ls)", "read_file(/a)"])
+    io.println("only ours, deleted: {not fs.exists(path)}")
+    io.file.write_file(path, "{{\"theme\":\"dark\",\"permissions\":{{\"allow\":[\"command(git status)\"]}}}}")
+    val added : array<string> = ai_agent_cli.antigravity_grant(path, ["command(git status)", "write_file(/c)"])
+    io.println("added: " + added.join(","))
+    ai_agent_cli.antigravity_revoke(path, added)
+    io.println("kept: " + encoding.json.stringify(encoding.json.parse(io.file.read_file(path))))
+    fs.remove(path)
+
+    // Steps.
+    for var t in ["Bash", "run_command", "Grep", "Edit", "Read", "view_file", "write_to_file", "LS", "WebSearch"] {
+        val d2 : array<string> = ai_agent_cli.classify(t, encoding.json.parse("{{\"command\":\"make test\",\"CommandLine\":\"ls\",\"pattern\":\"TODO\",\"file_path\":\"/work/src/a.txt\"}}"), "/work")
+        io.println(t + " -> " + d2.join(" | "))
+    }
+    io.println("label: " + ai_agent_cli.cut_label("a\nb   ").len().to_string() + " " + ai_agent_cli.cut_label("x".repeat(250)).len().to_string())
+    return 0
+}
